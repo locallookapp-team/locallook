@@ -190,6 +190,11 @@ export default function ProfilePage() {
       setProfile(prev => ({ ...prev, avatar_url: publicUrl }));
       setAvatarError(false);
       setImageSrc(null);
+
+      await supabase
+        .from('reviews')
+        .update({ reviewer_avatar: publicUrl })
+        .eq('user_id', user.id);
       
       fetch(`${API_BASE_URL}/api/users/${user.id}`, {
         method: 'PATCH',
@@ -214,6 +219,11 @@ export default function ProfilePage() {
 
       setProfile(prev => ({ ...prev, display_name: tempName }));
       setIsEditingName(false);
+
+      await supabase
+        .from('reviews')
+        .update({ reviewer_name: tempName })
+        .eq('user_id', user.id);
       
       fetch(`${API_BASE_URL}/api/users/${user.id}`, {
         method: 'PATCH',

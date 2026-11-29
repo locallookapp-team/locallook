@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { renderToString } from 'react-dom/server';
 import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
@@ -124,6 +124,9 @@ export default function MapPage() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
   const [avatarError, setAvatarError] = useState(false);
+
+  const location = useLocation();
+  const [highlightedItemId, setHighlightedItemId] = useState(null);
   
 
   const navigate = useNavigate();
@@ -168,11 +171,11 @@ export default function MapPage() {
               setActualUserLocation({ lat: latitude, lng: longitude });
               actualUserLocationRef.current = { lat: latitude, lng: longitude };
             },
-            () => {}, // Fail silently
+            () => {},
             { enableHighAccuracy: true, timeout: 5000, maximumAge: 60000 }
           );
         }
-      });
+      }).catch(() => {});
     }
   }, []);
 
@@ -592,31 +595,74 @@ export default function MapPage() {
   };
 
   useEffect(() => {
-    if (!searchTerm.trim()) { setSearchResults({ stores: [], items: [] }); return; }
+    if (!searchTerm.trim()) {
+      setSearchResults({ stores: [], items: [] });
+      setIsSearching(false);
+      return;
+    }
+
+    setIsSearching(true); // <-- Move this here so it triggers immediately on keystroke
+    let isCancelled = false;
+
     const delayDebounceFn = setTimeout(async () => {
-      setIsSearching(true);
       try {
-        const term = searchTerm.toLowerCase();
-        const storeHits = globalStoreCache.filter(store => {
-          return store.store_name?.toLowerCase().includes(term) || store.industry?.toLowerCase().includes(term) || store.store_category?.toLowerCase().includes(term);
-        }).slice(0, 5);
-          
-        const { data: itemHits, error: itemError } = await supabase.from('items').select('id, item_name, price, stores(id, store_name, lat, lng)').ilike('item_name', `%${searchTerm}%`).limit(4);
-        setSearchResults({ stores: storeHits, items: itemError ? [] : (itemHits || []) });
-      } catch (error) { console.error(error); } finally { setIsSearching(false); }
-    }, 300); 
-    return () => clearTimeout(delayDebounceFn);
+        const sanitized = searchTerm.trim().replace(/[%_,]/g, '');
+        if (!sanitized) {
+          if (!isCancelled) {
+            setSearchResults({ stores: [], items: [] });
+            setIsSearching(false);
+          }
+          return;
+        }
+
+        const [storeRes, itemRes] = await Promise.all([
+          supabase
+            .from('stores')
+            .select('id, store_name, store_category, industry, lat, lng, is_open, logo_url, cover_image_url')
+            .or(`store_name.ilike.%${sanitized}%,industry.ilike.%${sanitized}%,store_category.ilike.%${sanitized}%`)
+            .limit(5),
+          supabase
+            .from('items')
+            .select('id, store_id, item_name, price, image_url, stores(id, store_name, store_category, industry, lat, lng, is_open, logo_url, cover_image_url)')
+            .ilike('item_name', `%${sanitized}%`)
+            .limit(4)
+        ]);
+
+        if (!isCancelled) {
+          setSearchResults({
+            stores: storeRes.error ? [] : (storeRes.data || []),
+            items: itemRes.error ? [] : (itemRes.data || [])
+          });
+        }
+      } catch (error) {
+        console.error(error);
+      } finally {
+        if (!isCancelled) setIsSearching(false);
+      }
+    }, 300);
+
+    return () => {
+      isCancelled = true;
+      clearTimeout(delayDebounceFn);
+    };
   }, [searchTerm]);
 
-  const handleSearchResultClick = (target) => {
+  const handleSearchResultClick = (target, type = 'store') => {
     setIsSearchFocused(false);
     setSearchTerm('');
-    const lat = target.lat || target.stores?.lat;
-    const lng = target.lng || target.stores?.lng;
-    
-    if (map.current && lat && lng) {
-      map.current.flyTo({ center: [lng, lat], zoom: 18.5, duration: 1200, offset: [0, 160] });
-      setSelectedStore(target.stores ? target.stores : target);
+
+    if (type === 'item') {
+      const storeId = target.stores?.id || target.store_id;
+      if (storeId) {
+        navigate(`/store/${storeId}?item=${target.id}`, {
+          state: { targetItemId: target.id }
+        });
+      }
+      return;
+    }
+
+    if (target?.id) {
+      navigate(`/store/${target.id}`);
     }
   };
 
@@ -687,7 +733,7 @@ export default function MapPage() {
         }
       }
     });
-  }, [mapStores, isMapLoaded, zoom, selectedStore]); 
+  }, [mapStores, isMapLoaded, zoom, selectedStore, isDarkMode]);
 
   useEffect(() => {
     if (!map.current) return;
@@ -698,7 +744,6 @@ export default function MapPage() {
       const dist = calculateDistance(distanceBase.lat, distanceBase.lng, selectedStore.lat, selectedStore.lng).toFixed(2);
       
       const isOpen = selectedStore.is_open;
-      const coverImage = selectedStore.cover_image_url || selectedStore.cover_url || selectedStore.image_url;
       const categoryColor = CATEGORY_COLORS[selectedStore.store_category] || '#1E293B';
       
       const rating = selectedStore.rating || 0;
@@ -708,6 +753,9 @@ export default function MapPage() {
       const popupText = isDarkMode ? '#F8FAFC' : '#0F172A';
       const popupSub = isDarkMode ? '#94A3B8' : '#64748B';
       const popupBorder = isDarkMode ? '#334155' : '#E2E8F0';
+
+      const rawCover = selectedStore.cover_image_url || selectedStore.cover_url || selectedStore.image_url;
+      const coverImage = rawCover ? encodeURI(rawCover).replace(/'/g, '%27') : '';
 
       const headerContent = coverImage
         ? `background-image: url('${coverImage}'); background-size: cover; background-position: center;`
@@ -764,6 +812,7 @@ export default function MapPage() {
           </div>
         </div>
       `;
+      
 
       setTimeout(() => {
         const btn = document.getElementById('view-store-btn');
@@ -945,37 +994,115 @@ export default function MapPage() {
           
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '20px 24px 10px 36px', width: '100%', boxSizing: 'border-box' }}>
             <div style={{ position: 'relative', flexGrow: 1, pointerEvents: 'auto' }}>
-              <div style={{ display: 'flex', alignItems: 'center', backgroundColor: bgColors.primary, border: isSearchFocused ? '2px solid var(--brand-primary)' : `1px solid ${bgColors.border}`, borderRadius: '12px', padding: '0 16px', height: '42px', boxShadow: isSearchFocused ? '0 0 0 4px rgba(24,119,242,0.1)' : '0 4px 15px rgba(0,0,0,0.08)', transition: 'all 0.2s' }}>
+              <div style={{ display: 'flex', alignItems: 'center', backgroundColor: bgColors.primary, border: isSearchFocused ? '2px solid var(--brand-primary)' : `1px solid ${bgColors.border}`, borderRadius: '12px', padding: '0 14px', height: '42px', boxShadow: isSearchFocused ? '0 0 0 4px rgba(24,119,242,0.1)' : '0 4px 15px rgba(0,0,0,0.08)', transition: 'all 0.2s' }}>
                 <MdSearch size={20} color={isSearchFocused ? 'var(--brand-primary)' : bgColors.textMuted} />
-                <input type="text" placeholder="Search places, products or services..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} onFocus={() => setIsSearchFocused(true)} style={{ border: 'none', backgroundColor: 'transparent', flexGrow: 1, outline: 'none', fontSize: '13.5px', color: bgColors.textMain, marginLeft: '10px', fontWeight: '500', height: '100%' }} />
+                <input
+                  type="text"
+                  placeholder="Search places, products or services..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  onFocus={() => setIsSearchFocused(true)}
+                  style={{ border: 'none', backgroundColor: 'transparent', flexGrow: 1, outline: 'none', fontSize: '16px', color: bgColors.textMain, marginLeft: '10px', fontWeight: '500', height: '100%' }}
+                />
+                {searchTerm && (
+                  <button type="button" onClick={() => setSearchTerm('')} aria-label="Clear search" style={{ background: 'none', border: 'none', color: bgColors.textMuted, cursor: 'pointer', display: 'flex', alignItems: 'center', padding: '4px' }}>
+                    <MdClose size={18} />
+                  </button>
+                )}
               </div>
 
               {isSearchFocused && searchTerm.trim().length > 0 && (
                 <>
                   <div onClick={() => setIsSearchFocused(false)} style={{ position: 'fixed', inset: 0, zIndex: 999997 }} />
-                  <div className="custom-scrollbar" style={{ position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '6px', backgroundColor: bgColors.primary, border: `1px solid ${bgColors.border}`, borderRadius: '12px', boxShadow: '0 15px 35px rgba(0,0,0,0.1)', zIndex: 999998, overflowY: 'auto', maxHeight: '300px', padding: '8px 0' }}>
-                    {searchResults.stores.length === 0 && searchResults.items.length === 0 && !isSearching ? (
-                      <div style={{ padding: '16px', textAlign: 'center', color: bgColors.textMuted, fontSize: '13px' }}>No results found for "{searchTerm}"</div>
+                  <div
+                    className="custom-scrollbar"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    style={{ position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '6px', backgroundColor: bgColors.primary, border: `1px solid ${bgColors.border}`, borderRadius: '14px', boxShadow: '0 15px 35px rgba(0,0,0,0.2)', zIndex: 999998, overflowY: 'auto', maxHeight: '340px', padding: '8px 0' }}
+                  >
+                    {isSearching && searchResults.stores.length === 0 && searchResults.items.length === 0 ? (
+                      <div style={{ padding: '16px', textAlign: 'center', color: bgColors.textMuted, fontSize: '13px', fontWeight: '600' }}>
+                        Searching...
+                      </div>
+                    ) : searchResults.stores.length === 0 && searchResults.items.length === 0 ? (
+                      <div style={{ padding: '16px', textAlign: 'center', color: bgColors.textMuted, fontSize: '13px' }}>
+                        No results found for "{searchTerm}"
+                      </div>
                     ) : (
                       <>
                         {searchResults.stores.length > 0 && (
-                          <div style={{ paddingBottom: searchResults.items.length > 0 ? '10px' : '0' }}>
-                            <div style={{ padding: '6px 14px', fontSize: '10px', fontWeight: '900', color: bgColors.textMuted, textTransform: 'uppercase' }}>Stores</div>
-                            {searchResults.stores.map(store => (
-                              <div key={store.id} onClick={() => handleSearchResultClick(store)} style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px', cursor: 'pointer' }}>
-                                <div style={{ backgroundColor: isDarkMode ? '#1E3A8A' : '#EFF6FF', padding: '8px', borderRadius: '8px' }}><MdStorefront size={18} color="var(--brand-primary)" /></div>
-                                <div><div style={{ fontSize: '14px', fontWeight: '800', color: bgColors.textMain }}>{store.store_name}</div><div style={{ fontSize: '12px', color: bgColors.textMuted, fontWeight: '500' }}>{store.industry || store.store_category}</div></div>
-                              </div>
-                            ))}
+                          <div style={{ paddingBottom: searchResults.items.length > 0 ? '8px' : '0' }}>
+                            <div style={{ padding: '6px 14px', fontSize: '10px', fontWeight: '900', color: bgColors.textMuted, letterSpacing: '0.5px', textTransform: 'uppercase' }}>Stores</div>
+                            {searchResults.stores.map(store => {
+                              const storeThumb = store.logo_url || store.cover_image_url;
+                              return (
+                                <div
+                                  key={store.id}
+                                  onClick={() => handleSearchResultClick(store, 'store')}
+                                  onMouseEnter={(e) => e.currentTarget.style.backgroundColor = bgColors.hover}
+                                  onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
+                                  style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px 14px', cursor: 'pointer', transition: 'background-color 0.15s' }}
+                                >
+                                  {storeThumb ? (
+                                    <img
+                                      src={storeThumb}
+                                      alt={store.store_name}
+                                      style={{ width: '38px', height: '38px', borderRadius: '50%', objectFit: 'cover', border: `1px solid ${bgColors.border}`, flexShrink: 0, backgroundColor: bgColors.secondary }}
+                                    />
+                                  ) : (
+                                    <div style={{ width: '38px', height: '38px', borderRadius: '50%', backgroundColor: isDarkMode ? 'rgba(59, 130, 246, 0.16)' : '#EFF6FF', border: `1px solid ${bgColors.border}`, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                      <MdStorefront size={19} color="var(--brand-primary)" />
+                                    </div>
+                                  )}
+                                  <div style={{ minWidth: 0, flex: 1 }}>
+                                    <div style={{ fontSize: '14px', fontWeight: '800', color: bgColors.textMain, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      {store.store_name}
+                                    </div>
+                                    <div style={{ fontSize: '12px', color: bgColors.textMuted, fontWeight: '500', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      {store.industry || store.store_category}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
+
                         {searchResults.items.length > 0 && (
-                          <div style={{ borderTop: searchResults.stores.length > 0 ? `1px solid ${bgColors.border}` : 'none', paddingTop: searchResults.stores.length > 0 ? '10px' : '0' }}>
-                            <div style={{ padding: '6px 14px', fontSize: '10px', fontWeight: '900', color: bgColors.textMuted, textTransform: 'uppercase' }}>Menu Items & Products</div>
+                          <div style={{ borderTop: searchResults.stores.length > 0 ? `1px solid ${bgColors.border}` : 'none', paddingTop: searchResults.stores.length > 0 ? '8px' : '0' }}>
+                            <div style={{ padding: '6px 14px', fontSize: '10px', fontWeight: '900', color: bgColors.textMuted, letterSpacing: '0.5px', textTransform: 'uppercase' }}>Menu Items & Products</div>
                             {searchResults.items.map(item => (
-                              <div key={item.id} onClick={() => handleSearchResultClick(item)} style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '8px 14px', cursor: 'pointer' }}>
-                                <div style={{ backgroundColor: isDarkMode ? 'rgba(22, 163, 74, 0.2)' : '#F0FDF4', padding: '6px', borderRadius: '8px' }}><MdFastfood size={16} color="var(--success)" /></div>
-                                <div><div style={{ fontSize: '13px', fontWeight: '700', color: bgColors.textMain }}>{item.item_name} <span style={{ color: 'var(--success)', fontWeight: '800' }}>₱{item.price}</span></div><div style={{ fontSize: '11px', color: bgColors.textMuted }}>Available at {item.stores?.store_name}</div></div>
+                              <div
+                                key={item.id}
+                                onClick={() => handleSearchResultClick(item, 'item')}
+                                onMouseEnter={(e) => e.currentTarget.style.backgroundColor = bgColors.hover}
+                                onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
+                                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '10px 14px', cursor: 'pointer', transition: 'background-color 0.15s' }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: 1 }}>
+                                  {item.image_url ? (
+                                    <img
+                                      src={item.image_url}
+                                      alt={item.item_name}
+                                      style={{ width: '38px', height: '38px', borderRadius: '10px', objectFit: 'cover', border: `1px solid ${bgColors.border}`, flexShrink: 0, backgroundColor: bgColors.secondary }}
+                                    />
+                                  ) : (
+                                    <div style={{ width: '38px', height: '38px', borderRadius: '10px', backgroundColor: isDarkMode ? 'rgba(59, 130, 246, 0.16)' : '#EFF6FF', border: `1px solid ${bgColors.border}`, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                      <MdFastfood size={18} color="var(--brand-primary)" />
+                                    </div>
+                                  )}
+                                  <div style={{ minWidth: 0, flex: 1 }}>
+                                    <div style={{ fontSize: '13.5px', fontWeight: '800', color: bgColors.textMain, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      {item.item_name}
+                                    </div>
+                                    <div style={{ fontSize: '11.5px', color: bgColors.textMuted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      Available at {item.stores?.store_name}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <span style={{ fontSize: '13px', fontWeight: '800', color: isDarkMode ? '#60A5FA' : 'var(--brand-primary)', backgroundColor: isDarkMode ? 'rgba(59, 130, 246, 0.15)' : '#EFF6FF', padding: '4px 10px', borderRadius: '8px', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                                  ₱{Number(item.price).toFixed(2)}
+                                </span>
                               </div>
                             ))}
                           </div>
@@ -1062,9 +1189,27 @@ export default function MapPage() {
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 24px 0 36px', width: '100%', boxSizing: 'border-box' }}>
             <div style={{ position: 'relative', display: 'flex', alignItems: 'center', maxWidth: 'calc(100% - 130px)', pointerEvents: 'auto' }}>
-              {showLeftScroll && <button onClick={() => categoryScrollRef.current.scrollBy({ left: -200, behavior: 'smooth' })} style={{ position: 'absolute', left: '-18px', zIndex: 5, background: bgColors.primary, border: `1px solid ${bgColors.border}`, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 10px rgba(0,0,0,0.1)' }}><MdChevronLeft size={22} color={bgColors.textMain} /></button>}
+              {showLeftScroll && (
+                <button
+                  type="button"
+                  aria-label="Scroll categories left"
+                  onClick={() => categoryScrollRef.current?.scrollBy({ left: -680, behavior: 'smooth' })}
+                  style={{ position: 'absolute', left: '-16px', zIndex: 5, background: bgColors.primary, border: `1px solid ${bgColors.border}`, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 12px rgba(0,0,0,0.12)' }}
+                >
+                  <MdChevronLeft size={22} color={bgColors.textMain} />
+                </button>
+              )}
               
-              <div ref={categoryScrollRef} onScroll={checkScrollArrows} onMouseDown={handleMouseDown} onMouseLeave={handleMouseUp} onMouseUp={handleMouseUp} onMouseMove={handleMouseMove} style={{ display: 'flex', gap: '8px', overflowX: 'auto', scrollbarWidth: 'none', padding: '4px 0', WebkitOverflowScrolling: 'touch', cursor: 'grab', width: '100%' }}>
+              <div
+                ref={categoryScrollRef}
+                onScroll={checkScrollArrows}
+                onMouseDown={handleMouseDown}
+                onMouseLeave={handleMouseUp}
+                onMouseUp={handleMouseUp}
+                onMouseMove={handleMouseMove}
+                className="custom-scrollbar"
+                style={{ display: 'flex', gap: '8px', overflowX: 'auto', scrollbarWidth: 'none', padding: '4px 0', WebkitOverflowScrolling: 'touch', cursor: 'grab', width: '100%' }}
+              >
                 {categories.map(cat => (
                   <button key={cat} onClick={() => setActiveCategory(cat)} style={{ flexShrink: 0, padding: '8px 18px', borderRadius: '24px', border: activeCategory === cat ? '1px solid transparent' : `1px solid ${bgColors.border}`, backgroundColor: activeCategory === cat ? 'var(--brand-primary)' : bgColors.primary, color: activeCategory === cat ? 'white' : bgColors.textMuted, fontWeight: '700', fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}>
                     {getCategoryIcon(cat)} {cat}
@@ -1072,7 +1217,16 @@ export default function MapPage() {
                 ))}
               </div>
 
-              {showRightScroll && <button onClick={() => categoryScrollRef.current.scrollBy({ left: 200, behavior: 'smooth' })} style={{ position: 'absolute', right: '-16px', zIndex: 5, background: bgColors.primary, border: `1px solid ${bgColors.border}`, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 10px rgba(0,0,0,0.1)' }}><MdChevronRight size={22} color={bgColors.textMain} /></button>}
+              {showRightScroll && (
+                <button
+                  type="button"
+                  aria-label="Scroll categories right"
+                  onClick={() => categoryScrollRef.current?.scrollBy({ left: 680, behavior: 'smooth' })}
+                  style={{ position: 'absolute', right: '-16px', zIndex: 5, background: bgColors.primary, border: `1px solid ${bgColors.border}`, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 12px rgba(0,0,0,0.12)' }}
+                >
+                  <MdChevronRight size={22} color={bgColors.textMain} />
+                </button>
+              )}
             </div>
 
             <button onClick={() => setIsFilterOpen(true)} style={{ pointerEvents: 'auto', padding: '8px 18px', borderRadius: '24px', border: `1px solid ${bgColors.border}`, backgroundColor: bgColors.primary, color: bgColors.textMuted, fontWeight: '700', fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', boxShadow: '0 2px 6px rgba(0,0,0,0.05)' }}>
@@ -1103,7 +1257,28 @@ export default function MapPage() {
                 <span style={{ fontSize: '20px', fontWeight: '900', color: '#FFFFFF', letterSpacing: '-0.5px' }}>LocalLook</span>
               </div>
               
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  onClick={toggleDarkMode}
+                  aria-label="Toggle color theme"
+                  style={{
+                    width: '36px',
+                    height: '36px',
+                    borderRadius: '50%',
+                    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+                    border: '1px solid rgba(255, 255, 255, 0.35)',
+                    color: '#FFFFFF',
+                    display: 'flex',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    cursor: 'pointer',
+                    flexShrink: 0
+                  }}
+                >
+                  {isDarkMode ? <MdLightMode size={19} /> : <MdDarkMode size={19} />}
+                </button>
+
                 <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
                   <NotificationBell session={session} isSidebarMode={false} />
                 </div>
@@ -1145,36 +1320,98 @@ export default function MapPage() {
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: '12px', position: 'relative' }}>
+            <div style={{ display: 'flex', gap: '10px', position: 'relative' }}>
               
-              <div style={{ display: 'flex', alignItems: 'center', backgroundColor: '#FFFFFF', borderRadius: '20px', padding: '0 14px', height: '42px', flexGrow: 1, boxShadow: '0 4px 10px rgba(0,0,0,0.1)' }}>
-                <MdSearch size={20} color="#64748B" />
-                <input type="text" placeholder="Search places, stores..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} onFocus={() => setIsSearchFocused(true)} style={{ border: 'none', background: 'transparent', flexGrow: 1, outline: 'none', color: '#0F172A', fontSize: '14px', marginLeft: '8px', fontWeight: '500', height: '100%', width: '100%' }} />
+              <div style={{ display: 'flex', alignItems: 'center', backgroundColor: bgColors.primary, border: `1px solid ${bgColors.border}`, borderRadius: '20px', padding: '0 14px', height: '42px', flexGrow: 1, minWidth: 0, boxShadow: '0 4px 10px rgba(0,0,0,0.1)' }}>
+                <MdSearch size={20} color={bgColors.textMuted} style={{ flexShrink: 0 }} />
+                <input
+                  type="text"
+                  placeholder="Search places, stores..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  onFocus={() => setIsSearchFocused(true)}
+                  style={{ border: 'none', background: 'transparent', flexGrow: 1, minWidth: 0, outline: 'none', color: bgColors.textMain, fontSize: '16px', marginLeft: '8px', fontWeight: '500', height: '100%', width: '100%' }}
+                />
+                {searchTerm && (
+                  <button type="button" onClick={() => setSearchTerm('')} aria-label="Clear search" style={{ background: 'none', border: 'none', color: bgColors.textMuted, cursor: 'pointer', display: 'flex', alignItems: 'center', padding: '2px', flexShrink: 0 }}>
+                    <MdClose size={18} />
+                  </button>
+                )}
               </div>
               
-              <button onClick={() => setIsFilterOpen(true)} style={{ width: '42px', height: '42px', backgroundColor: '#FFFFFF', borderRadius: '12px', border: 'none', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', boxShadow: '0 4px 10px rgba(0,0,0,0.1)', color: 'var(--brand-primary)', flexShrink: 0, position: 'relative' }}>
+              <button onClick={() => setIsFilterOpen(true)} style={{ width: '42px', height: '42px', backgroundColor: bgColors.primary, border: `1px solid ${bgColors.border}`, borderRadius: '12px', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', boxShadow: '0 4px 10px rgba(0,0,0,0.1)', color: 'var(--brand-primary)', flexShrink: 0, position: 'relative' }}>
                 <MdTune size={20} />
                 {(activeCategory !== 'All' || filters.openNow || filters.distance !== 10 || filters.minRating > 0) && (
-                  <span style={{ position: 'absolute', top: '8px', right: '8px', width: '10px', height: '10px', backgroundColor: 'var(--danger)', borderRadius: '50%', border: '2px solid #FFFFFF' }} />
+                  <span style={{ position: 'absolute', top: '8px', right: '8px', width: '10px', height: '10px', backgroundColor: 'var(--danger)', borderRadius: '50%', border: `2px solid ${bgColors.primary}` }} />
                 )}
               </button>
 
               {isSearchFocused && searchTerm.trim().length > 0 && (
                  <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 999998, marginTop: '12px' }}>
                     <div onClick={() => setIsSearchFocused(false)} style={{ position: 'fixed', inset: 0, zIndex: -1 }} />
-                    <div className="custom-scrollbar" style={{ backgroundColor: bgColors.primary, border: `1px solid ${bgColors.border}`, borderRadius: '16px', boxShadow: '0 15px 35px rgba(0,0,0,0.15)', overflowY: 'auto', maxHeight: '50vh', padding: '8px 0' }}>
-                      {searchResults.stores.map(store => (
-                        <div key={store.id} onClick={() => handleSearchResultClick(store)} style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', borderBottom: `1px solid ${bgColors.secondary}` }}>
-                          <MdStorefront size={20} color="var(--brand-primary)" />
-                          <div style={{ fontSize: '14px', fontWeight: '800', color: bgColors.textMain }}>{store.store_name}</div>
+                    <div
+                      className="custom-scrollbar"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      style={{ backgroundColor: bgColors.primary, border: `1px solid ${bgColors.border}`, borderRadius: '16px', boxShadow: '0 15px 35px rgba(0,0,0,0.2)', overflowY: 'auto', maxHeight: '50vh', padding: '8px 0' }}
+                    >
+                      {isSearching && searchResults.stores.length === 0 && searchResults.items.length === 0 ? (
+                        <div style={{ padding: '16px', textAlign: 'center', color: bgColors.textMuted, fontSize: '13px', fontWeight: '600' }}>
+                          Searching...
                         </div>
-                      ))}
-                      {searchResults.items.map(item => (
-                        <div key={item.id} onClick={() => handleSearchResultClick(item)} style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', borderBottom: `1px solid ${bgColors.secondary}` }}>
-                          <MdFastfood size={18} color="var(--success)" />
-                          <div><div style={{ fontSize: '13px', fontWeight: '700', color: bgColors.textMain }}>{item.item_name} <span style={{ color: 'var(--success)' }}>₱{item.price}</span></div></div>
+                      ) : searchResults.stores.length === 0 && searchResults.items.length === 0 ? (
+                        <div style={{ padding: '16px', textAlign: 'center', color: bgColors.textMuted, fontSize: '13px' }}>
+                          No results found for "{searchTerm}"
                         </div>
-                      ))}
+                      ) : (
+                        <>
+                          {searchResults.stores.map(store => {
+                            const storeThumb = store.logo_url || store.cover_image_url;
+                            return (
+                              <div key={store.id} onClick={() => handleSearchResultClick(store, 'store')} style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 16px', borderBottom: `1px solid ${bgColors.secondary}`, cursor: 'pointer' }}>
+                                {storeThumb ? (
+                                  <img
+                                    src={storeThumb}
+                                    alt={store.store_name}
+                                    style={{ width: '38px', height: '38px', borderRadius: '50%', objectFit: 'cover', border: `1px solid ${bgColors.border}`, flexShrink: 0 }}
+                                  />
+                                ) : (
+                                  <div style={{ width: '38px', height: '38px', borderRadius: '50%', backgroundColor: isDarkMode ? 'rgba(59, 130, 246, 0.16)' : '#EFF6FF', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                    <MdStorefront size={19} color="var(--brand-primary)" />
+                                  </div>
+                                )}
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ fontSize: '14px', fontWeight: '800', color: bgColors.textMain, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{store.store_name}</div>
+                                  <div style={{ fontSize: '11.5px', color: bgColors.textMuted }}>{store.industry || store.store_category}</div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {searchResults.items.map(item => (
+                            <div key={item.id} onClick={() => handleSearchResultClick(item, 'item')} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '12px 16px', borderBottom: `1px solid ${bgColors.secondary}`, cursor: 'pointer' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: 1 }}>
+                                {item.image_url ? (
+                                  <img
+                                    src={item.image_url}
+                                    alt={item.item_name}
+                                    style={{ width: '38px', height: '38px', borderRadius: '10px', objectFit: 'cover', border: `1px solid ${bgColors.border}`, flexShrink: 0 }}
+                                  />
+                                ) : (
+                                  <div style={{ width: '38px', height: '38px', borderRadius: '10px', backgroundColor: isDarkMode ? 'rgba(59, 130, 246, 0.16)' : '#EFF6FF', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                    <MdFastfood size={18} color="var(--brand-primary)" />
+                                  </div>
+                                )}
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ fontSize: '13.5px', fontWeight: '800', color: bgColors.textMain, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.item_name}</div>
+                                  {item.stores?.store_name && <div style={{ fontSize: '11.5px', color: bgColors.textMuted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Available at {item.stores.store_name}</div>}
+                                </div>
+                              </div>
+                              <span style={{ fontSize: '13px', fontWeight: '800', color: isDarkMode ? '#60A5FA' : 'var(--brand-primary)', backgroundColor: isDarkMode ? 'rgba(59, 130, 246, 0.15)' : '#EFF6FF', padding: '4px 10px', borderRadius: '8px', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                                ₱{Number(item.price).toFixed(2)}
+                              </span>
+                            </div>
+                          ))}
+                        </>
+                      )}
                     </div>
                  </div>
               )}
@@ -1182,8 +1419,8 @@ export default function MapPage() {
           </div>
 
           <div style={{ padding: '12px 16px', display: 'flex', justifyContent: 'flex-end', pointerEvents: 'none' }}>
-            <button onClick={() => setIsLocationModalOpen(true)} style={{ pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: '6px', background: '#FFFFFF', border: 'none', padding: '10px 16px', borderRadius: '24px', color: '#0F172A', fontSize: '14px', fontWeight: '800', cursor: 'pointer', boxShadow: '0 4px 15px rgba(0,0,0,0.1)' }}>
-              <MdLocationOn size={18} color="var(--brand-primary)" /> {activeLocation.name} <MdExpandMore size={18} color="#64748B" />
+            <button onClick={() => setIsLocationModalOpen(true)} style={{ pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: '6px', background: bgColors.primary, border: `1px solid ${bgColors.border}`, padding: '10px 16px', borderRadius: '24px', color: bgColors.textMain, fontSize: '14px', fontWeight: '800', cursor: 'pointer', boxShadow: '0 4px 15px rgba(0,0,0,0.12)' }}>
+              <MdLocationOn size={18} color="var(--brand-primary)" /> {activeLocation.name} <MdExpandMore size={18} color={bgColors.textMuted} />
             </button>
           </div>
         </div>

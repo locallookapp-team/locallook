@@ -2,12 +2,30 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../supabaseClient';
 import { CATEGORY_COLORS } from '../components/MapMarkers';
-import { 
-  MdLocationOn, MdLocationOff, MdStorefront, MdStore,
-  MdStar, MdRestaurantMenu, MdCheckCircle, MdLocalOffer,
-  MdFastfood, MdLocalMall, MdSpa, MdLocalHospital, 
-  MdDirectionsCar, MdHotel, MdHomeRepairService, MdBusinessCenter,
-  MdGridView, MdChevronRight, MdChevronLeft, MdArrowBack, MdTune, MdClose, MdSearch, MdExpandMore
+import {
+  MdSearch,
+  MdTune,
+  MdExpandMore,
+  MdLocationOn,
+  MdStore,
+  MdStorefront,
+  MdClose,
+  MdStar,
+  MdChevronLeft,
+  MdChevronRight,
+  MdArrowBack,
+  MdCheckCircle,
+  MdLocalOffer,
+  MdRestaurantMenu,
+  MdGridView,
+  MdRestaurant,
+  MdShoppingCart,
+  MdFaceRetouchingNatural,
+  MdLocalHospital,
+  MdDirectionsCar,
+  MdHotel,
+  MdHomeRepairService,
+  MdAccountBalance
 } from 'react-icons/md';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://locallook-api.onrender.com';
@@ -31,15 +49,15 @@ const formatDistance = (km) => {
 const DEFAULT_LOCATION = { lat: 12.3985, lng: 121.9823 };
 
 const CATEGORIES = [
-  { name: 'All', icon: <MdGridView size={16} /> },
-  { name: 'Food & Dining', icon: <MdFastfood size={16} /> },
-  { name: 'Grocery & Retail', icon: <MdLocalMall size={16} /> },
-  { name: 'Beauty & Personal Care', icon: <MdSpa size={16} /> },
-  { name: 'Health & Medical', icon: <MdLocalHospital size={16} /> },
-  { name: 'Automotive', icon: <MdDirectionsCar size={16} /> },
-  { name: 'Travel & Accommodation', icon: <MdHotel size={16} /> },
-  { name: 'Home & Professional Services', icon: <MdHomeRepairService size={16} /> },
-  { name: 'Financial & Business', icon: <MdBusinessCenter size={16} /> }
+  { name: 'All', icon: <MdGridView size={18} /> },
+  { name: 'Food & Dining', icon: <MdRestaurant size={18} /> },
+  { name: 'Grocery & Retail', icon: <MdShoppingCart size={18} /> },
+  { name: 'Beauty & Personal Care', icon: <MdFaceRetouchingNatural size={18} /> },
+  { name: 'Health & Medical', icon: <MdLocalHospital size={18} /> },
+  { name: 'Automotive', icon: <MdDirectionsCar size={18} /> },
+  { name: 'Travel & Accommodation', icon: <MdHotel size={18} /> },
+  { name: 'Home & Professional Services', icon: <MdHomeRepairService size={18} /> },
+  { name: 'Financial & Business', icon: <MdAccountBalance size={18} /> }
 ];
 
 export default function ExplorePage() {
@@ -50,6 +68,9 @@ export default function ExplorePage() {
   
   const [viewMode, setViewMode] = useState('places'); 
   const [focusedSwimlane, setFocusedSwimlane] = useState(null); 
+  const [selectedProduct, setSelectedProduct] = useState(null);
+  const [selectedOptions, setSelectedOptions] = useState({});
+  const [selectedVariant, setSelectedVariant] = useState(null);
   const [userLocation, setUserLocation] = useState(DEFAULT_LOCATION);
   const [locationError, setLocationError] = useState(false);
 
@@ -63,6 +84,7 @@ export default function ExplorePage() {
   const swimlaneRefs = useRef({});
   const dragState = useRef({ isDown: false, startX: 0, scrollLeft: 0, activeRef: null });
   const [scrollState, setScrollState] = useState({
+    categories: { left: false, right: true },
     near: { left: false, right: true },
     top: { left: false, right: true },
     new: { left: false, right: true }
@@ -84,7 +106,7 @@ export default function ExplorePage() {
         const storesData = await storesRes.json();
 
         const { data: reviewsData } = await supabase.from('reviews').select('store_id, rating');
-        const { data: itemsData } = await supabase.from('items').select('*, stores(store_name, is_open, store_category)');
+        const { data: itemsData } = await supabase.from('items').select('*, stores(store_name, is_open, store_category, logo_url)');
 
         const processedStores = storesData.map(store => {
           const storeReviews = reviewsData ? reviewsData.filter(r => r.store_id === store.id) : [];
@@ -97,7 +119,7 @@ export default function ExplorePage() {
         
         // Initial scroll check
         setTimeout(() => {
-          ['near', 'top', 'new'].forEach(checkScrollVisibility);
+          ['categories', 'near', 'top', 'new'].forEach(checkScrollVisibility);
         }, 100);
 
       } catch (error) { console.error("Error fetching explore data:", error); } finally { setLoading(false); }
@@ -154,9 +176,10 @@ export default function ExplorePage() {
   const scrollSwimlane = (refKey, direction) => {
     const ref = swimlaneRefs.current[refKey];
     if (ref) {
-      const scrollAmount = direction === 'left' ? -400 : 400;
+      const distance = refKey === 'categories' ? 680 : 520;
+      const scrollAmount = direction === 'left' ? -distance : distance;
       ref.scrollBy({ left: scrollAmount, behavior: 'smooth' });
-      setTimeout(() => checkScrollVisibility(refKey), 300);
+      setTimeout(() => checkScrollVisibility(refKey), 350);
     }
   };
 
@@ -298,7 +321,40 @@ export default function ExplorePage() {
   };
 
   const renderItemCard = (item) => (
-    <div key={`desktop-item-${item.id}`} className="explore-card" onClick={() => navigate(`/store/${item.store_id}`)} style={{ display: 'flex', padding: '16px', backgroundColor: 'var(--surface-color)', gap: '16px', alignItems: 'center', cursor: 'pointer', borderRadius: '16px', border: '1px solid var(--border-color)', boxShadow: '0 4px 10px rgba(0,0,0,0.02)', overflow: 'hidden' }}>
+    <div
+      key={`desktop-item-${item.id}`}
+      className="explore-card"
+      onClick={() => {
+        let parsedOptions = [];
+        try {
+          parsedOptions = typeof item.options === 'string' ? JSON.parse(item.options) : item.options;
+        } catch (e) {}
+        const optionGroups = Array.isArray(parsedOptions) ? parsedOptions : [];
+
+        const initialSelections = {};
+        optionGroups.forEach(group => {
+          if (group.choices && group.choices.length > 0) {
+            initialSelections[group.name] = group.choices[0];
+          }
+        });
+
+        setSelectedProduct({ ...item, parsedOptions: optionGroups });
+        setSelectedOptions(initialSelections);
+      }}
+      style={{
+        width: '100%',
+        display: 'flex',
+        padding: '16px',
+        backgroundColor: 'var(--surface-color)',
+        gap: '16px',
+        alignItems: 'center',
+        cursor: 'pointer',
+        borderRadius: '16px',
+        border: '1px solid var(--border-color)',
+        boxShadow: '0 4px 10px rgba(0,0,0,0.02)',
+        overflow: 'hidden'
+      }}
+    >
       <div className="explore-card-vignette" />
       {item.image_url ? (
         <img src={item.image_url} alt={item.item_name} style={{ width: '80px', height: '80px', objectFit: 'cover', borderRadius: '12px', flexShrink: 0, border: '1px solid var(--border-color)' }} />
@@ -334,13 +390,49 @@ export default function ExplorePage() {
         
         .desktop-ui { display: block; }
         .mobile-ui-block { display: none; }
-        .explore-container { padding: 20px; }
+        .explore-container { padding: 8px 20px 20px 20px; }
         
         .swimlane-wrapper { position: relative; }
         .swimlane-arrow { position: absolute; top: 50%; transform: translateY(-50%); z-index: 10; opacity: 0; transition: opacity 0.2s; background: var(--surface-color); border: 1px solid var(--border-color); border-radius: 50%; width: 44px; height: 44px; display: flex; justify-content: center; align-items: center; cursor: pointer; box-shadow: 0 8px 20px rgba(0,0,0,0.1); color: var(--text-main); }
         .swimlane-wrapper:hover .swimlane-arrow { opacity: 1; }
         .swimlane-arrow.left { left: 5px; }
         .swimlane-arrow.right { right: 5px; }
+
+        .category-pills-wrapper { position: relative; display: flex; align-items: center; }
+        .category-pill-arrow {
+          position: absolute;
+          top: 50%;
+          transform: translateY(-50%);
+          z-index: 10;
+          width: 34px;
+          height: 34px;
+          border-radius: 50%;
+          background: var(--surface-color);
+          border: 1px solid var(--border-color);
+          display: flex;
+          justify-content: center;
+          align-items: center;
+          cursor: pointer;
+          color: var(--text-main);
+          box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+          transition: transform 0.15s, background-color 0.15s;
+        }
+        .category-pill-arrow:hover {
+          background: var(--surface-hover);
+          transform: translateY(-50%) scale(1.06);
+        }
+        .category-pill-arrow.left { left: 8px; }
+        .category-pill-arrow.right { right: 8px; }
+
+        .category-pills-track {
+          margin-left: 16px;
+          margin-right: 16px;
+          padding: 4px 0;
+        }
+        @media (min-width: 769px) {
+          .category-pills-track.has-left-arrow { margin-left: 25px; }
+          .category-pills-track.has-right-arrow { margin-right: 25px; }
+        }
 
         @keyframes ping { 75%, 100% { transform: scale(2); opacity: 0; } }
 
@@ -361,11 +453,48 @@ export default function ExplorePage() {
           opacity: 1;
         }
 
+        .explore-sticky-header {
+          padding: 14px 36px 0 36px;
+        }
+        .explore-header-top {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 16px;
+          margin-bottom: 10px;
+        }
+        .explore-header-controls {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          flex: 1;
+          justify-content: flex-end;
+          min-width: 0;
+        }
+        .explore-search-box {
+          width: 100%;
+          max-width: 300px;
+        }
+
         @media (max-width: 768px) {
           .desktop-ui { display: none !important; }
           .mobile-ui-block { display: block !important; }
           .explore-container { padding: 0; }
           .grid-container { display: flex; flex-direction: column; gap: 0; }
+          .explore-sticky-header {
+            padding: 12px 16px 0 16px;
+          }
+          .explore-header-top {
+            flex-direction: column;
+            align-items: stretch;
+            gap: 10px;
+          }
+          .explore-header-controls {
+            justify-content: space-between;
+          }
+          .explore-search-box {
+            max-width: 100%;
+          }
         }
       `}</style>
 
@@ -384,7 +513,10 @@ export default function ExplorePage() {
               <div style={{ position: 'relative' }}>
                 <button onClick={() => setIsCategoryDropdownOpen(!isCategoryDropdownOpen)} style={{ width: '100%', padding: '12px 16px', borderRadius: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', fontSize: '14px', fontWeight: '700', color: 'var(--text-main)' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ color: 'var(--brand-primary)' }}>{CATEGORIES.find(c => c.name === filters.category)?.icon}</span> {filters.category}
+                    <span style={{ display: 'flex', alignItems: 'center', color: 'var(--brand-primary)' }}>
+                      {CATEGORIES.find(c => c.name === filters.category)?.icon}
+                    </span>
+                    {filters.category}
                   </div>
                   <MdExpandMore size={20} color="var(--text-muted)" style={{ transform: isCategoryDropdownOpen ? 'rotate(180deg)' : 'none', transition: '0.2s' }} />
                 </button>
@@ -392,7 +524,10 @@ export default function ExplorePage() {
                   <div className="custom-scrollbar" style={{ position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '8px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '12px', boxShadow: '0 10px 25px rgba(0,0,0,0.1)', zIndex: 10, maxHeight: '200px', overflowY: 'auto' }}>
                     {CATEGORIES.map(cat => (
                       <div key={cat.name} onClick={() => { setFilters({...filters, category: cat.name}); setIsCategoryDropdownOpen(false); setFocusedSwimlane(null); }} style={{ padding: '12px 16px', display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', borderBottom: '1px solid var(--border-color)', backgroundColor: filters.category === cat.name ? 'var(--surface-hover)' : 'transparent', color: filters.category === cat.name ? 'var(--brand-primary)' : 'var(--text-main)', fontWeight: '700', fontSize: '13px' }}>
-                        <div style={{ color: filters.category === cat.name ? 'var(--brand-primary)' : 'var(--text-muted)' }}>{cat.icon}</div>{cat.name}
+                        <div style={{ display: 'flex', alignItems: 'center', color: filters.category === cat.name ? 'var(--brand-primary)' : 'var(--text-muted)' }}>
+                          {cat.icon}
+                        </div>
+                        {cat.name}
                       </div>
                     ))}
                   </div>
@@ -441,51 +576,284 @@ export default function ExplorePage() {
         </div>
       )}
 
-      {/* 🚀 COMPACT STICKY HEADER */}
-      <div style={{ position: 'sticky', top: 0, zIndex: 100, backgroundColor: 'var(--bg-color)', padding: '12px 16px', borderBottom: '1px solid var(--border-color)', boxShadow: '0 2px 10px rgba(0,0,0,0.02)' }}>
+      {/* 🚀 PRODUCT DETAIL MODAL */}
+      {selectedProduct && (() => {
+        const optionGroups = selectedProduct.parsedOptions || [];
+        let displayPrice = parseFloat(selectedProduct.price) || 0;
+        let maxVariantPrice = 0;
+        let hasVariantPrice = false;
+
+        Object.values(selectedOptions).forEach(choice => {
+          if (choice && choice.priceDiff && !isNaN(parseFloat(choice.priceDiff))) {
+            const p = parseFloat(choice.priceDiff);
+            if (p > 0) {
+              hasVariantPrice = true;
+              if (p > maxVariantPrice) maxVariantPrice = p;
+            }
+          }
+        });
+        if (hasVariantPrice) displayPrice = maxVariantPrice;
+
+        const matchedStore = stores.find(s => s.id === selectedProduct.store_id);
+        const storeLogo = selectedProduct.stores?.logo_url || matchedStore?.logo_url;
+
+        return (
+          <div
+            onClick={() => setSelectedProduct(null)}
+            style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(4px)', zIndex: 999999, display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '16px' }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="custom-scrollbar"
+              style={{ backgroundColor: 'var(--surface-color)', borderRadius: '20px', width: '100%', maxWidth: '350px', maxHeight: '90vh', overflowY: 'auto', border: '1px solid var(--border-color)', boxShadow: '0 20px 40px rgba(0,0,0,0.22)' }}
+            >
+              {/* Compact Whole Square Product Image Header */}
+              <div style={{ position: 'relative', width: '100%', padding: '16px 16px 12px 16px', backgroundColor: 'var(--surface-hover)', display: 'flex', justifyContent: 'center', alignItems: 'center', borderBottom: '1px solid var(--border-color)', boxSizing: 'border-box' }}>
+                <button
+                  onClick={() => setSelectedProduct(null)}
+                  style={{ position: 'absolute', top: '10px', right: '10px', width: '30px', height: '30px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(8px)', border: '1px solid rgba(255,255,255,0.2)', color: 'white', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', zIndex: 2 }}
+                >
+                  <MdClose size={17} />
+                </button>
+
+                <div style={{ position: 'relative', width: '350px', height: '300px', borderRadius: '14px', overflow: 'hidden', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', boxShadow: '0 6px 16px rgba(0,0,0,0.08)', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
+                  {selectedProduct.image_url ? (
+                    <img
+                      src={selectedProduct.image_url}
+                      alt={selectedProduct.item_name}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                    />
+                  ) : (
+                    <MdRestaurantMenu size={44} color="var(--icon-color)" style={{ opacity: 0.45 }} />
+                  )}
+
+                  {selectedProduct.stores && (
+                    <div style={{ position: 'absolute', bottom: '8px', left: '8px', padding: '3px 8px', borderRadius: '6px', fontSize: '9.5px', fontWeight: '900', backgroundColor: 'rgba(15, 23, 42, 0.78)', backdropFilter: 'blur(8px)', color: selectedProduct.stores.is_open ? '#34D399' : '#CBD5E1', border: '1px solid rgba(255,255,255,0.18)', zIndex: 2 }}>
+                      {selectedProduct.stores.is_open ? '● OPEN NOW' : 'CLOSED'}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Product Details Body */}
+              <div style={{ padding: '14px 16px 16px 16px' }}>
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '7px' }}>
+                  {selectedProduct.stores?.store_category && (
+                    <span style={{ fontSize: '10.5px', fontWeight: '800', color: 'var(--brand-primary)', backgroundColor: 'var(--surface-hover)', padding: '3px 8px', borderRadius: '6px' }}>
+                      {selectedProduct.stores.store_category}
+                    </span>
+                  )}
+                  {selectedProduct.item_category && (
+                    <span style={{ fontSize: '10.5px', fontWeight: '700', color: 'var(--text-muted)', backgroundColor: 'var(--bg-color)', border: '1px solid var(--border-color)', padding: '3px 8px', borderRadius: '6px' }}>
+                      {selectedProduct.item_category}
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px', marginBottom: '6px' }}>
+                  <h2 style={{ margin: 0, fontSize: '17px', fontWeight: '900', color: 'var(--text-main)', lineHeight: '1.25' }}>
+                    {selectedProduct.item_name}
+                  </h2>
+                  <div style={{ fontSize: '17px', fontWeight: '900', color: 'var(--brand-primary)', flexShrink: 0 }}>
+                    ₱{displayPrice.toFixed(0)}
+                  </div>
+                </div>
+
+                {selectedProduct.description && (
+                  <p style={{ margin: '0 0 12px 0', fontSize: '12.5px', color: 'var(--text-muted)', lineHeight: '1.45', overflowWrap: 'anywhere' }}>
+                    {selectedProduct.description}
+                  </p>
+                )}
+
+                {/* Variants & Prices (from item.options) */}
+                {optionGroups.length > 0 && (
+                  <div style={{ marginBottom: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {optionGroups.map((group, gIndex) => (
+                      <div key={gIndex}>
+                        <div style={{ fontSize: '10.5px', fontWeight: '800', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: '6px' }}>
+                          {group.name}
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                          {(group.choices || []).map((choice, cIndex) => {
+                            const isSelected = selectedOptions[group.name]?.name === choice.name;
+                            const priceDiff = parseFloat(choice.priceDiff);
+
+                            return (
+                              <button
+                                key={cIndex}
+                                type="button"
+                                onClick={() => setSelectedOptions(prev => ({ ...prev, [group.name]: choice }))}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  padding: '5px 10px',
+                                  borderRadius: '8px',
+                                  border: isSelected ? '1.5px solid var(--brand-primary)' : '1px solid var(--border-color)',
+                                  backgroundColor: isSelected ? 'var(--surface-hover)' : 'var(--bg-color)',
+                                  color: isSelected ? 'var(--brand-primary)' : 'var(--text-main)',
+                                  fontSize: '11.5px',
+                                  fontWeight: '700',
+                                  cursor: 'pointer',
+                                  transition: 'all 0.15s'
+                                }}
+                              >
+                                <span>{choice.name}</span>
+                                {priceDiff > 0 && (
+                                  <span style={{ fontWeight: '900', color: isSelected ? 'var(--brand-primary)' : 'var(--text-muted)' }}>
+                                    • ₱{priceDiff.toFixed(0)}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Store Info Row ("Available at" + Real Store Logo) */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '8px 10px', backgroundColor: 'var(--bg-color)', borderRadius: '12px', border: '1px solid var(--border-color)', marginBottom: '12px' }}>
+                  {storeLogo ? (
+                    <img
+                      src={storeLogo}
+                      alt={selectedProduct.stores?.store_name || 'Store Logo'}
+                      style={{ width: '32px', height: '32px', borderRadius: '8px', objectFit: 'cover', border: '1px solid var(--border-color)', flexShrink: 0 }}
+                    />
+                  ) : (
+                    <div style={{ width: '32px', height: '32px', borderRadius: '8px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', display: 'flex', justifyContent: 'center', alignItems: 'center', color: 'var(--brand-primary)', flexShrink: 0 }}>
+                      <MdStorefront size={16} />
+                    </div>
+                  )}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: '10px', fontWeight: '700', color: 'var(--text-muted)' }}>Available at</div>
+                    <div style={{ fontSize: '12.5px', fontWeight: '800', color: 'var(--text-main)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {selectedProduct.stores?.store_name || 'Local Store'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* View in Store Action Button (Deep-links to the product section) */}
+                <button
+                  onClick={() => {
+                    const target = selectedProduct;
+                    setSelectedProduct(null);
+                    navigate(`/store/${target.store_id}?item=${target.id}`, {
+                      state: {
+                        targetItemId: target.id,
+                        highlightItemId: target.id,
+                        targetTab: 'Offerings',
+                        targetSection: target.item_category || null
+                      }
+                    });
+                  }}
+                  style={{ width: '100%', padding: '10px 14px', backgroundColor: 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '12px', fontWeight: '900', fontSize: '13.5px', cursor: 'pointer', display: 'flex', justifyContent: 'center', alignItems: 'center', boxShadow: '0 4px 12px rgba(37,99,235,0.22)' }}
+                >
+                  View in Store
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 🚀 COMPACT STICKY HEADER WITH UNDERLINE TABS */}
+      <div className="explore-sticky-header" style={{ position: 'sticky', top: 0, zIndex: 100, backgroundColor: 'var(--bg-color)', borderBottom: '1px solid var(--border-color)', boxShadow: '0 2px 10px rgba(0,0,0,0.02)' }}>
         
-        {/* Title Row */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-          <div>
-            <h1 style={{ margin: 0, fontSize: '22px', fontWeight: '900', color: 'var(--text-main)', letterSpacing: '-0.5px' }}>Explore</h1>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: locationError ? '#D97706' : 'var(--text-muted)', marginTop: '2px', fontWeight: '600' }}>
-              <MdLocationOn size={14} /> {locationError ? 'Location disabled. Using Odiongan Plaza.' : 'Showing places near you'}
+        {/* Top Row: Title + Compact Controls */}
+        <div className="explore-header-top">
+          <div style={{ flexShrink: 0 }}>
+            <h1 style={{ margin: 0, fontSize: '21px', fontWeight: '900', color: 'var(--text-main)', letterSpacing: '-0.5px', lineHeight: '1.15' }}>Explore</h1>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', color: locationError ? '#D97706' : 'var(--text-muted)', marginTop: '2px', fontWeight: '600' }}>
+              <MdLocationOn size={13} /> {locationError ? 'Using Odiongan Plaza' : 'Near you'}
+            </div>
+          </div>
+
+          <div className="explore-header-controls">
+            {/* Compact Search Input */}
+            <div className="explore-search-box" style={{ display: 'flex', alignItems: 'center', backgroundColor: 'var(--surface-color)', borderRadius: '10px', padding: '0 12px', height: '38px', border: '1px solid var(--border-color)' }}>
+              <MdSearch size={18} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+              <input
+                type="text"
+                placeholder={`Search ${viewMode}...`}
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                style={{ border: 'none', background: 'transparent', flexGrow: 1, outline: 'none', color: 'var(--text-main)', fontSize: '13.5px', marginLeft: '8px', fontWeight: '500', height: '100%', minWidth: 0 }}
+              />
+              {searchTerm && (
+                <button
+                  onClick={() => setSearchTerm('')}
+                  style={{ background: 'none', border: 'none', padding: '2px', display: 'flex', alignItems: 'center', cursor: 'pointer', color: 'var(--text-muted)' }}
+                >
+                  <MdClose size={16} />
+                </button>
+              )}
+            </div>
+
+            {/* Open Now Toggle + Filter Button */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+              <div onClick={() => setFilters({ ...filters, openNow: !filters.openNow })} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', userSelect: 'none' }}>
+                <span style={{ fontSize: '12.5px', fontWeight: '700', color: filters.openNow ? '#10B981' : 'var(--text-muted)', transition: 'color 0.3s' }}>Open Now</span>
+                <div style={{ width: '34px', height: '18px', backgroundColor: filters.openNow ? '#10B981' : 'var(--border-color)', borderRadius: '12px', position: 'relative', transition: 'background-color 0.3s' }}>
+                  <div style={{ width: '14px', height: '14px', backgroundColor: 'white', borderRadius: '50%', position: 'absolute', top: '2px', left: filters.openNow ? '18px' : '2px', transition: 'left 0.3s cubic-bezier(0.4, 0.0, 0.2, 1)', boxShadow: '0 2px 4px rgba(0,0,0,0.2)' }} />
+                </div>
+              </div>
+
+              <button onClick={() => setIsFilterOpen(true)} style={{ position: 'relative', width: '38px', height: '38px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '10px', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: 'var(--text-main)', flexShrink: 0 }}>
+                <MdTune size={18} />
+                {(filters.category !== 'All' || filters.distance !== 10 || filters.minRating > 0) && (
+                  <span style={{ position: 'absolute', top: '7px', right: '7px', width: '7px', height: '7px', backgroundColor: '#EF4444', borderRadius: '50%', border: '2px solid var(--surface-color)' }} />
+                )}
+              </button>
             </div>
           </div>
         </div>
 
-        {/* Global Search and Filter Button */}
-        <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', backgroundColor: 'var(--surface-color)', borderRadius: '12px', padding: '0 12px', height: '42px', flexGrow: 1, border: '1px solid var(--border-color)' }}>
-            <MdSearch size={20} color="var(--text-muted)" />
-            <input type="text" placeholder={`Search ${viewMode}...`} value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} style={{ border: 'none', background: 'transparent', flexGrow: 1, outline: 'none', color: 'var(--text-main)', fontSize: '14px', marginLeft: '8px', fontWeight: '500', height: '100%' }} />
-          </div>
-          <button onClick={() => setIsFilterOpen(true)} style={{ position: 'relative', width: '42px', height: '42px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '12px', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: 'var(--text-main)', flexShrink: 0 }}>
-            <MdTune size={20} />
-            {(filters.category !== 'All' || filters.distance !== 10 || filters.minRating > 0) && (
-              <span style={{ position: 'absolute', top: '8px', right: '8px', width: '8px', height: '8px', backgroundColor: '#EF4444', borderRadius: '50%', border: '2px solid var(--surface-color)' }} />
-            )}
+        {/* Bottom Row: Underline Tabs */}
+        <div style={{ display: 'flex', gap: '24px' }}>
+          <button
+            onClick={() => { setViewMode('places'); setFocusedSwimlane(null); }}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '7px',
+              padding: '10px 0',
+              background: 'none',
+              border: 'none',
+              borderBottom: viewMode === 'places' ? '3px solid var(--brand-primary)' : '3px solid transparent',
+              color: viewMode === 'places' ? 'var(--brand-primary)' : 'var(--text-muted)',
+              fontWeight: '800',
+              fontSize: '14px',
+              cursor: 'pointer',
+              transition: 'color 0.2s, border-color 0.2s',
+              marginBottom: '-1px'
+            }}
+          >
+            <MdStorefront size={17} /> Places
+          </button>
+          <button
+            onClick={() => { setViewMode('products'); setFocusedSwimlane(null); }}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '7px',
+              padding: '10px 0',
+              background: 'none',
+              border: 'none',
+              borderBottom: viewMode === 'products' ? '3px solid var(--brand-primary)' : '3px solid transparent',
+              color: viewMode === 'products' ? 'var(--brand-primary)' : 'var(--text-muted)',
+              fontWeight: '800',
+              fontSize: '14px',
+              cursor: 'pointer',
+              transition: 'color 0.2s, border-color 0.2s',
+              marginBottom: '-1px'
+            }}
+          >
+            <MdLocalOffer size={17} /> Products
           </button>
         </div>
 
-        {/* Unified View Toggle & Open Now */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ display: 'flex', backgroundColor: 'var(--surface-hover)', padding: '3px', borderRadius: '12px', border: '1px solid var(--border-color)', width: '220px' }}>
-            <button onClick={() => { setViewMode('places'); setFocusedSwimlane(null); }} style={{ flex: 1, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '6px', padding: '8px 10px', borderRadius: '10px', border: 'none', fontWeight: '800', fontSize: '13px', cursor: 'pointer', transition: 'all 0.2s', backgroundColor: viewMode === 'places' ? 'var(--surface-color)' : 'transparent', color: viewMode === 'places' ? 'var(--brand-primary)' : 'var(--text-muted)', boxShadow: viewMode === 'places' ? '0 2px 4px rgba(0,0,0,0.05)' : 'none' }}>
-              <MdStorefront size={16} /> Places
-            </button>
-            <button onClick={() => { setViewMode('products'); setFocusedSwimlane(null); }} style={{ flex: 1, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '6px', padding: '8px 10px', borderRadius: '10px', border: 'none', fontWeight: '800', fontSize: '13px', cursor: 'pointer', transition: 'all 0.2s', backgroundColor: viewMode === 'products' ? 'var(--surface-color)' : 'transparent', color: viewMode === 'products' ? 'var(--brand-primary)' : 'var(--text-muted)', boxShadow: viewMode === 'products' ? '0 2px 4px rgba(0,0,0,0.05)' : 'none' }}>
-              <MdLocalOffer size={16} /> Products
-            </button>
-          </div>
-          
-          <div onClick={() => setFilters({...filters, openNow: !filters.openNow})} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', userSelect: 'none' }}>
-            <span style={{ fontSize: '13px', fontWeight: '700', color: filters.openNow ? '#10B981' : 'var(--text-muted)', transition: 'color 0.3s' }}>Open Now</span>
-            <div style={{ width: '36px', height: '20px', backgroundColor: filters.openNow ? '#10B981' : 'var(--border-color)', borderRadius: '12px', position: 'relative', transition: 'background-color 0.3s' }}>
-              <div style={{ width: '16px', height: '16px', backgroundColor: 'white', borderRadius: '50%', position: 'absolute', top: '2px', left: filters.openNow ? '18px' : '2px', transition: 'left 0.3s cubic-bezier(0.4, 0.0, 0.2, 1)', boxShadow: '0 2px 4px rgba(0,0,0,0.2)' }} />
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* DYNAMIC CONTENT AREA */}
@@ -498,6 +866,84 @@ export default function ExplorePage() {
           </div>
         ) : (
           <>
+            {/* Horizontal Category Sub-Tabs (Shared across Places & Products) */}
+            <div className="category-pills-wrapper" style={{ margin: '4px 0 12px 0' }}>
+              {scrollState.categories?.left && (
+                <button
+                  type="button"
+                  aria-label="Scroll categories left"
+                  className="category-pill-arrow left desktop-ui"
+                  onClick={() => scrollSwimlane('categories', 'left')}
+                >
+                  <MdChevronLeft size={22} />
+                </button>
+              )}
+
+              <div
+                ref={el => { swimlaneRefs.current['categories'] = el; }}
+                onScroll={() => checkScrollVisibility('categories')}
+                onMouseDown={(e) => handleDragStart(e, 'categories')}
+                onMouseLeave={handleDragEnd}
+                onMouseUp={handleDragEnd}
+                onMouseMove={handleDragMove}
+                className={`custom-scrollbar category-pills-track${scrollState.categories?.left ? ' has-left-arrow' : ''}${scrollState.categories?.right ? ' has-right-arrow' : ''}`}
+                style={{
+                  display: 'flex',
+                  gap: '8px',
+                  overflowX: 'auto',
+                  width: '100%',
+                  cursor: 'grab',
+                  userSelect: 'none'
+                }}
+              >
+                {CATEGORIES.map(cat => {
+                  const isActive = filters.category === cat.name;
+                  return (
+                    <button
+                      key={`cat-tab-${cat.name}`}
+                      onClick={() => {
+                        setFilters(prev => ({ ...prev, category: cat.name }));
+                        setFocusedSwimlane(null);
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        padding: '8px 14px',
+                        borderRadius: '999px',
+                        border: isActive ? '1.5px solid var(--brand-primary)' : '1px solid var(--border-color)',
+                        backgroundColor: isActive ? 'var(--brand-primary)' : 'var(--surface-color)',
+                        color: isActive ? 'white' : 'var(--text-main)',
+                        fontWeight: '800',
+                        fontSize: '13px',
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0,
+                        transition: 'all 0.2s',
+                        boxShadow: isActive ? '0 4px 10px rgba(37,99,235,0.2)' : 'none'
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', color: isActive ? 'white' : 'var(--brand-primary)' }}>
+                        {cat.icon}
+                      </span>
+                      {cat.name}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {scrollState.categories?.right && (
+                <button
+                  type="button"
+                  aria-label="Scroll categories right"
+                  className="category-pill-arrow right desktop-ui"
+                  onClick={() => scrollSwimlane('categories', 'right')}
+                >
+                  <MdChevronRight size={22} />
+                </button>
+              )}
+            </div>
+
             {/* ====== VIEW: PLACES ====== */}
             {viewMode === 'places' && (
               <>
@@ -642,33 +1088,37 @@ export default function ExplorePage() {
               </>
             )}
 
-            {/* ====== VIEW: PRODUCTS ====== */}
+            {/* ====== VIEW: PRODUCTS (GRID) ====== */}
             {viewMode === 'products' && (
-              <div style={{ paddingTop: '20px' }}>
-                 <h2 style={{ fontSize: '22px', fontWeight: '900', color: 'var(--text-main)', marginBottom: '20px', padding: '0 16px' }}>
-                   {searchTerm ? 'Search Results' : (filters.category === 'All' ? 'Popular Offerings' : `${filters.category} Offerings`)}
-                 </h2>
-                 {filteredItems.length === 0 ? (
-                   <div style={{ textAlign: 'center', padding: '60px 20px', color: 'var(--text-muted)', border: '1px dashed var(--border-color)', borderRadius: '16px', margin: '0 16px' }}>
-                     <MdLocalOffer size={48} style={{ opacity: 0.3, marginBottom: '12px' }} />
-                     <p style={{ margin: 0, fontWeight: '700', fontSize: '16px' }}>No items found right now.</p>
-                   </div>
-                 ) : (
-                   <>
-                     <div className="desktop-ui">
-                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '20px', padding: '0 16px' }}>
-                         {/* 🚀 FIXED: Changed to renderItemCard */}
-                         {filteredItems.map(item => renderItemCard(item))}
-                       </div>
-                     </div>
-                     <div className="mobile-ui-block">
-                       <div style={{ display: 'flex', flexDirection: 'column', padding: '0 16px', gap: '12px' }}>
-                         {/* 🚀 FIXED: Changed to renderItemCard */}
-                         {filteredItems.map(item => renderItemCard(item))}
-                       </div>
-                     </div>
-                   </>
-                 )}
+              <div style={{ paddingTop: '4px' }}>
+                {filteredItems.length === 0 ? (
+                  <div style={{ textAlign: 'center', padding: '60px 20px', color: 'var(--text-muted)', border: '1px dashed var(--border-color)', borderRadius: '16px', margin: '0 16px' }}>
+                    <MdLocalOffer size={48} style={{ opacity: 0.3, marginBottom: '12px' }} />
+                    <p style={{ margin: '0 0 16px 0', fontWeight: '700', fontSize: '16px' }}>No items found matching your filters.</p>
+                    <button
+                      onClick={() => {
+                        setFilters({ category: 'All', distance: 10, minRating: 0, openNow: false });
+                        setSearchTerm('');
+                      }}
+                      style={{ padding: '10px 20px', backgroundColor: 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '10px', fontWeight: '800', fontSize: '13px', cursor: 'pointer' }}
+                    >
+                      Clear Filters
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="desktop-ui">
+                      <div className="grid-container" style={{ padding: '0 16px' }}>
+                        {filteredItems.map(item => renderItemCard(item))}
+                      </div>
+                    </div>
+                    <div className="mobile-ui-block">
+                      <div style={{ display: 'flex', flexDirection: 'column', padding: '0 16px', gap: '12px' }}>
+                        {filteredItems.map(item => renderItemCard(item))}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </>

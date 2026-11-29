@@ -15,12 +15,12 @@ import {
   MdLocalOffer, MdRocketLaunch, MdPayment, MdRestaurantMenu, MdCheckCircle, 
   MdCancel, MdWarning, MdClose, MdSettings, MdStorefront, MdStore, MdVerifiedUser, MdUploadFile,
   MdInsertDriveFile, MdStar, MdReply, MdMoreVert, MdDesktopMac, MdQrCode,
-  MdLocationOn, MdVisibility, MdLock, MdSchedule, MdPalette
+  MdLocationOn, MdVisibility, MdLock, MdSchedule, MdPalette,
+  MdExpandMore, MdCheck, MdMyLocation
 } from "react-icons/md";  
-
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors } from '@dnd-kit/core';
-import { arrayMove, SortableContext, horizontalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
-import { restrictToHorizontalAxis } from '@dnd-kit/modifiers';
+import { arrayMove, SortableContext, horizontalListSortingStrategy, verticalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
+import { restrictToHorizontalAxis, restrictToVerticalAxis } from '@dnd-kit/modifiers';
 import { CSS } from '@dnd-kit/utilities';
 
 const API_BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_URL) 
@@ -43,6 +43,11 @@ const BUSINESS_TAXONOMY = {
 
 const PRESET_COLORS = ['#DC2626', '#EA580C', '#F59E0B', '#EAB308', '#84CC16', '#10B981', '#06B6D4', '#3B82F6', '#000000', '#EC4899'];
 
+const MAX_ITEM_NAME = 60;
+const MAX_ITEM_DESC = 160;
+const MAX_STORE_NAME = 50;
+const MAX_STORE_DESC = 250;
+
 const fetchAddressFromCoords = async (lng, lat) => {
   if (!MAPBOX_TOKEN) return '';
   try {
@@ -50,6 +55,44 @@ const fetchAddressFromCoords = async (lng, lat) => {
     const data = await res.json();
     return data.features?.[0]?.place_name || '';
   } catch (e) { return ''; }
+};
+const extractCoords = (primary, fallback) => {
+  const toValidNum = (v) => {
+    if (v === '' || v === null || v === undefined) return null;
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  let lat = toValidNum(primary?.lat) ?? toValidNum(fallback?.lat);
+  let lng = toValidNum(primary?.lng) ?? toValidNum(fallback?.lng);
+
+  // Fallback: decode GeoJSON or PostGIS EWKB hex from `location` if lat/lng columns are null
+  const loc = primary?.location || fallback?.location;
+  if ((lat === null || lng === null) && loc) {
+    if (typeof loc === 'object' && Array.isArray(loc.coordinates)) {
+      lng = toValidNum(loc.coordinates[0]);
+      lat = toValidNum(loc.coordinates[1]);
+    } else if (typeof loc === 'string' && /^[0-9a-fA-F]{42,50}$/.test(loc)) {
+      try {
+        const offset = loc.length === 50 ? 18 : 10;
+        const readDoubleLE = (hexStart) => {
+          const bytes = new Uint8Array(8);
+          for (let i = 0; i < 8; i++) {
+            bytes[i] = parseInt(loc.substr(hexStart + i * 2, 2), 16);
+          }
+          return new DataView(bytes.buffer).getFloat64(0, true);
+        };
+        const parsedLng = readDoubleLE(offset);
+        const parsedLat = readDoubleLE(offset + 16);
+        if (Number.isFinite(parsedLat) && Number.isFinite(parsedLng)) {
+          lng = parsedLng;
+          lat = parsedLat;
+        }
+      } catch (e) { /* ignore malformed hex */ }
+    }
+  }
+
+  return { lat, lng };
 };
 
 const createImage = (url) => new Promise((resolve, reject) => {
@@ -91,6 +134,29 @@ function SortableCategory({ id, activeCategory, brandColor, onClick }) {
   );
 }
 
+function SortableMenuItem({ item, children }) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: String(item.id) });
+
+  const style = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    position: 'relative',
+    zIndex: isDragging ? 50 : 1,
+    backgroundColor: isDragging ? 'var(--surface-hover)' : 'var(--surface-color)',
+    boxShadow: isDragging ? '0 10px 25px rgba(0,0,0,0.18)' : 'none',
+    opacity: isDragging ? 0.95 : 1,
+    cursor: isDragging ? 'grabbing' : 'grab',
+    userSelect: 'none',
+    touchAction: 'none'
+  };
+
+  return (
+    <div ref={setNodeRef} style={style} {...attributes} {...listeners}>
+      {children}
+    </div>
+  );
+}
+
 function VerificationPanel({ store, userId, onStoreUpdate }) {
   const [dtiFile, setDtiFile] = useState(null);
   const [birFile, setBirFile] = useState(null);
@@ -101,6 +167,7 @@ function VerificationPanel({ store, userId, onStoreUpdate }) {
   const [existingDti, setExistingDti] = useState(null);
   const [existingBir, setExistingBir] = useState(null);
   const [isVerified, setIsVerified] = useState(false);
+  
   
 
   useEffect(() => {
@@ -328,6 +395,9 @@ export default function DashboardPage() {
 
   const [isScheduleModalOpen, setIsScheduleModalOpen] = useState(false);
   const [isEditStoreModalOpen, setIsEditStoreModalOpen] = useState(false);
+  const [openStoreDropdown, setOpenStoreDropdown] = useState(null);
+  const [isLocatingMerchant, setIsLocatingMerchant] = useState(false);
+  const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [editStoreData, setEditStoreData] = useState({ 
     id: '', store_name: '', store_category: '', industry: '', description: '', phone: '', email: '', website: '', lat: '', lng: '', cover_image_url: '', logo_url: '',
     showPhone: false, showEmail: false, showWebsite: false, showAddress: false, addressText: '', theme_settings: {} 
@@ -345,12 +415,16 @@ export default function DashboardPage() {
   const [editingItemId, setEditingItemId] = useState(null); 
   
   const [categoryOrder, setCategoryOrder] = useState([]);
+  const [itemOrder, setItemOrder] = useState([]);
   const [activeCategory, setActiveCategory] = useState('');
   
   const scrollContainerRef = useRef(null);
   const sectionRefs = useRef({});
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
-  
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 5 }
+    })
+  );
   const [imageToCrop, setImageToCrop] = useState(null);
   const [cropType, setCropType] = useState('item'); 
   const [crop, setCrop] = useState({ x: 0, y: 0 });
@@ -505,17 +579,14 @@ export default function DashboardPage() {
   const handleDeletePost = async (postId) => {
     if (!window.confirm("Are you sure you want to delete this broadcast?")) return;
     try {
-      // 1. Find the post to check if there is a photo to delete from storage
       const post = merchantPosts.find(p => p.id === postId);
       if (post?.photo_url) {
          const oldPath = post.photo_url.split('/merchant-posts/')[1];
          if (oldPath) await supabase.storage.from('merchant-posts').remove([oldPath]);
       }
-      // 2. Delete from database
       const { error } = await supabase.from('merchant_posts').delete().eq('id', postId);
       if (error) throw error;
       
-      // 3. Update UI
       setMerchantPosts(prev => prev.filter(p => p.id !== postId));
     } catch (err) {
       alert("Failed to delete post: " + err.message);
@@ -523,12 +594,11 @@ export default function DashboardPage() {
   };
 
   useEffect(() => {
-    let isCurrent = true; // 🚀 FIXED: Race Condition Flag prevents old fetches from overriding the UI
+    let isCurrent = true;
 
     if (activeStore?.id) {
       const currentId = activeStore.id;
       
-      // 1. INSTANT CACHE LOAD
       if (storeCache.current[currentId]) {
         const cached = storeCache.current[currentId];
         setItems(cached.items);
@@ -539,12 +609,11 @@ export default function DashboardPage() {
         setItems([]);
         setCategoryOrder([]);
         setStoreOperators([]);
-        setIsFetchingItems(true); // 🚀 Trigger skeleton loading
+        setIsFetchingItems(true);
       }
 
       if (activeTab === 'reviews') setStoreReviews([]);
 
-      // 2. BACKGROUND SYNC
       const loadStoreData = async () => {
         try {
           const [storeRes, itemsRes] = await Promise.all([
@@ -552,7 +621,7 @@ export default function DashboardPage() {
             fetch(`${API_BASE_URL}/api/stores/${currentId}/items`).then(res => res.ok ? res.json() : [])
           ]);
 
-          if (!isCurrent) return; // 🚀 FIXED: If the user clicked another store, kill this fetch!
+          if (!isCurrent) return;
 
           if (storeRes.error) throw storeRes.error;
           const storeData = storeRes.data;
@@ -580,15 +649,37 @@ export default function DashboardPage() {
           const operatorsRes = await fetch(`${API_BASE_URL}/api/stores/${currentId}/operators`, { headers });
           const fetchedOperators = operatorsRes.ok ? await operatorsRes.json() : [];
 
-          if (!isCurrent) return; // 🚀 FIXED: Final check before setting state to prevent glitches
+          if (!isCurrent) return;
 
-          // 3. UPDATE UI & SAVE TO CACHE
           setCategoryOrder(finalCategoryOrder);
           setItems(fetchedItems);
           setStoreOperators(fetchedOperators);
           setActiveStore(prev => ({ ...prev, ...storeData }));
-          setIsFetchingItems(false); // Hide skeletons
+          setIsFetchingItems(false);
+          if (!isCurrent) return;
+
+          const { lat: resolvedLat, lng: resolvedLng } = extractCoords(storeData, activeStore);
+          const mergedStoreData = {
+            ...storeData,
+            ...(resolvedLat !== null ? { lat: resolvedLat } : {}),
+            ...(resolvedLng !== null ? { lng: resolvedLng } : {})
+          };
+
+          setCategoryOrder(finalCategoryOrder);
+          setItems(fetchedItems);
+          setStoreOperators(fetchedOperators);
+          setActiveStore(prev => ({ ...prev, ...mergedStoreData }));
+          setIsFetchingItems(false);
           
+          setEditStoreData({ 
+            id: storeData.id, store_name: storeData.store_name, store_category: storeData.store_category, industry: storeData.industry || '', description: storeData.description || '', 
+            phone: storeData.phone || '', email: storeData.email || '', website: storeData.website || '',
+            lat: resolvedLat ?? '',
+            lng: resolvedLng ?? '',
+            cover_image_url: storeData.cover_image_url || '', logo_url: storeData.logo_url || '', showPhone: !!theme.showPhone, showEmail: !!theme.showEmail, showWebsite: !!theme.showWebsite, showAddress: !!theme.showAddress, 
+            addressText: theme.addressText || '', theme_settings: theme
+          });
+
           setEditStoreData({ 
             id: storeData.id, store_name: storeData.store_name, store_category: storeData.store_category, industry: storeData.industry || '', description: storeData.description || '', 
             phone: storeData.phone || '', email: storeData.email || '', website: storeData.website || '', lat: storeData.lat, lng: storeData.lng,
@@ -614,11 +705,11 @@ export default function DashboardPage() {
       if (activeTab === 'broadcast') fetchMerchantPosts(); 
     }
 
-    // 🚀 FIXED: Cleanup function runs the millisecond the activeStore.id changes!
     return () => {
       isCurrent = false; 
     };
   }, [activeStore?.id, activeTab]);
+  
 
   useEffect(() => {
     const uniqueCats = [...new Set(items.map(i => i.item_category || 'Uncategorized'))];
@@ -626,6 +717,13 @@ export default function DashboardPage() {
       const newOrder = [...prevOrder];
       uniqueCats.forEach(c => { if (!newOrder.includes(c)) newOrder.push(c); });
       return newOrder.filter(c => uniqueCats.includes(c)); 
+    });
+
+    const currentIds = items.map(i => String(i.id));
+    setItemOrder(prev => {
+      const filtered = prev.filter(id => currentIds.includes(id));
+      const added = currentIds.filter(id => !filtered.includes(id));
+      return [...added, ...filtered];
     });
   }, [items]);
 
@@ -637,101 +735,239 @@ export default function DashboardPage() {
         .catch(err => console.error(err));
     }
   }, [isEditStoreModalOpen, activeStore?.id]);
+  
+
+  const renderEditPinHTML = (category, industry, name) =>
+    renderToString(
+      <CustomMapPin
+        category={category}
+        industry={industry}
+        storeName={name || 'Store Location'}
+        showLabel={true}
+        isDotMode={false}
+        size={34}
+      />
+    );
+
+  const placeOrUpdateEditPin = (lng, lat, category, industry, name) => {
+    if (!editMap.current || lng === '' || lat === '' || lng == null || lat == null) return;
+    const numLng = parseFloat(lng);
+    const numLat = parseFloat(lat);
+    if (Number.isNaN(numLng) || Number.isNaN(numLat)) return;
+
+    const htmlString = renderEditPinHTML(category, industry, name);
+
+    // Reset marker if it belongs to a destroyed map instance from a previous visit
+    if (editPinRef.current && editPinRef.current._map !== editMap.current) {
+      editPinRef.current.remove();
+      editPinRef.current = null;
+    }
+
+    if (!editPinRef.current) {
+      const el = document.createElement('div');
+      el.style.zIndex = '99999';
+      el.style.cursor = 'grab';
+      el.innerHTML = `<div class="edit-pin-inner">${htmlString}</div>`;
+
+      editPinRef.current = new mapboxgl.Marker({ element: el, anchor: 'bottom', draggable: true })
+        .setLngLat([numLng, numLat])
+        .addTo(editMap.current);
+
+      editPinRef.current.on('dragend', async () => {
+        const lngLat = editPinRef.current.getLngLat();
+        const newLng = lngLat.lng.toFixed(6);
+        const newLat = lngLat.lat.toFixed(6);
+        let addressText = editStoreRef.current.addressText;
+        if (editStoreRef.current.showAddress) {
+          addressText = await fetchAddressFromCoords(newLng, newLat);
+        }
+        setEditStoreData(prev => ({ ...prev, lat: newLat, lng: newLng, addressText }));
+      });
+    } else {
+      const inner = editPinRef.current.getElement().querySelector('.edit-pin-inner');
+      if (inner) inner.innerHTML = htmlString;
+      editPinRef.current.setLngLat([numLng, numLat]).addTo(editMap.current);
+    }
+  };
 
   useEffect(() => {
-    if (isEditStoreModalOpen && editMapContainer.current && !editMap.current) {
+    if (!isEditStoreModalOpen) {
+      if (editPinRef.current) {
+        editPinRef.current.remove();
+        editPinRef.current = null;
+      }
+      if (editMap.current) {
+        editMap.current.remove();
+        editMap.current = null;
+      }
+      setOpenStoreDropdown(null);
+      return;
+    }
+
+    if (editMapContainer.current && !editMap.current) {
+      // Read from editStoreData first so fresh remounts don't fall back to default coordinates
+      const rawLng = editStoreData.lng ?? editStoreRef.current.lng;
+      const rawLat = editStoreData.lat ?? editStoreRef.current.lat;
+      const initialLng = parseFloat(rawLng) || 121.9823;
+      const initialLat = parseFloat(rawLat) || 12.3985;
+
       editMap.current = new mapboxgl.Map({
-        container: editMapContainer.current, 
-        style: 'mapbox://styles/locallook/cmqttzcqe004h01rc8ya580zb', 
-        center: [editStoreData.lng || 121.9823, editStoreData.lat || 12.3985], 
-        zoom: 15.5, 
-        pitch: 60, 
-        attributionControl: false 
+        container: editMapContainer.current,
+        style: 'mapbox://styles/locallook/cmqttzcqe004h01rc8ya580zb',
+        center: [initialLng, initialLat],
+        zoom: 16,
+        pitch: 60,
+        attributionControl: false
       });
-      
+
       editMap.current.addControl(new mapboxgl.NavigationControl({ showZoom: false, visualizePitch: true }), 'bottom-right');
 
-      allStoresForMap.forEach(store => {
-        const htmlString = renderToString(
-          <CustomMapPin category={store.store_category} industry={store.industry} storeName={store.store_name} showLabel={false} isDotMode={false} size={28} />
-        );
-        const el = document.createElement('div');
-        el.style.opacity = '0.5'; 
-        el.style.cursor = 'not-allowed';
-        el.innerHTML = htmlString;
-        new mapboxgl.Marker({ element: el, anchor: 'bottom' }).setLngLat([store.lng, store.lat]).addTo(editMap.current);
-      });
+      const syncInitialPin = () => {
+        const lng = editStoreData.lng ?? editStoreRef.current.lng;
+        const lat = editStoreData.lat ?? editStoreRef.current.lat;
+        const cat = editStoreData.store_category ?? editStoreRef.current.store_category;
+        const ind = editStoreData.industry ?? editStoreRef.current.industry;
+        const name = editStoreData.store_name ?? editStoreRef.current.store_name;
 
-      const updateDraggablePin = (lng, lat) => {
-        const htmlString = renderToString(
-          <CustomMapPin category={editStoreData.store_category} industry={editStoreData.industry} storeName={editStoreData.store_name || "Store Location"} showLabel={true} isDotMode={false} size={34} />
-        );
-        
-        if (!editPinRef.current) {
-          const el = document.createElement('div');
-          el.style.zIndex = '99999';
-          el.innerHTML = htmlString;
-          editPinRef.current = new mapboxgl.Marker({ element: el, anchor: 'bottom', draggable: true })
-            .setLngLat([lng, lat])
-            .addTo(editMap.current);
-            
-          editPinRef.current.on('dragend', async () => {
-            const lngLat = editPinRef.current.getLngLat();
-            const newLng = lngLat.lng.toFixed(6); const newLat = lngLat.lat.toFixed(6);
-            let addressText = editStoreRef.current.addressText;
-            if (editStoreRef.current.showAddress) addressText = await fetchAddressFromCoords(newLng, newLat);
-            setEditStoreData(prev => ({ ...prev, lat: newLat, lng: newLng, addressText }));
-          });
-        } else {
-          editPinRef.current.getElement().innerHTML = htmlString;
-          editPinRef.current.setLngLat([lng, lat]);
+        if (lng && lat && editMap.current) {
+          editMap.current.setCenter([parseFloat(lng), parseFloat(lat)]);
+          placeOrUpdateEditPin(lng, lat, cat, ind, name);
         }
       };
 
-      if (editStoreData.lng && editStoreData.lat) {
-        updateDraggablePin(editStoreData.lng, editStoreData.lat);
-      }
+      editMap.current.on('load', () => {
+        editMap.current?.resize();
+        syncInitialPin();
+      });
+
+      syncInitialPin();
 
       editMap.current.on('click', async (e) => {
-        const lng = e.lngLat.lng.toFixed(6); const lat = e.lngLat.lat.toFixed(6);
+        const lng = e.lngLat.lng.toFixed(6);
+        const lat = e.lngLat.lat.toFixed(6);
         let addressText = editStoreRef.current.addressText;
-        if (editStoreRef.current.showAddress) addressText = await fetchAddressFromCoords(lng, lat);
+        if (editStoreRef.current.showAddress) {
+          addressText = await fetchAddressFromCoords(lng, lat);
+        }
         setEditStoreData(prev => ({ ...prev, lat, lng, addressText }));
-        updateDraggablePin(lng, lat);
+        placeOrUpdateEditPin(
+          lng,
+          lat,
+          editStoreRef.current.store_category,
+          editStoreRef.current.industry,
+          editStoreRef.current.store_name
+        );
       });
     }
 
-    if (isEditStoreModalOpen && editMap.current && editPinRef.current && editStoreData.lng && editStoreData.lat) {
-      const htmlString = renderToString(
-        <CustomMapPin category={editStoreData.store_category} industry={editStoreData.industry} storeName={editStoreData.store_name || "Store Location"} showLabel={true} isDotMode={false} size={34} />
-      );
-      editPinRef.current.getElement().innerHTML = htmlString;
-      editPinRef.current.setLngLat([editStoreData.lng, editStoreData.lat]);
-    }
-
-    return () => { 
-      if (!isEditStoreModalOpen && editMap.current) { 
-        editMap.current.remove(); editMap.current = null; editPinRef.current = null; 
-      } 
+    return () => {
+      if (editPinRef.current) {
+        editPinRef.current.remove();
+        editPinRef.current = null;
+      }
+      if (editMap.current) {
+        editMap.current.remove();
+        editMap.current = null;
+      }
     };
-  }, [isEditStoreModalOpen, editStoreData.lng, editStoreData.lat, editStoreData.store_category, editStoreData.store_name, allStoresForMap]);
+  }, [isEditStoreModalOpen]);
 
+  useEffect(() => {
+    if (!isEditStoreModalOpen || !editMap.current || allStoresForMap.length === 0) return;
+    allStoresForMap.forEach(store => {
+      const htmlString = renderToString(
+        <CustomMapPin category={store.store_category} industry={store.industry} storeName={store.store_name} showLabel={false} isDotMode={false} size={28} />
+      );
+      const el = document.createElement('div');
+      el.style.opacity = '0.45';
+      el.style.pointerEvents = 'none';
+      el.innerHTML = htmlString;
+      new mapboxgl.Marker({ element: el, anchor: 'bottom' }).setLngLat([store.lng, store.lat]).addTo(editMap.current);
+    });
+  }, [isEditStoreModalOpen, allStoresForMap]);
+
+  useEffect(() => {
+    if (!isEditStoreModalOpen || !editMap.current) return;
+    if (editStoreData.lng && editStoreData.lat) {
+      placeOrUpdateEditPin(
+        editStoreData.lng,
+        editStoreData.lat,
+        editStoreData.store_category,
+        editStoreData.industry,
+        editStoreData.store_name
+      );
+    }
+  }, [
+    isEditStoreModalOpen,
+    editStoreData.lng,
+    editStoreData.lat,
+    editStoreData.store_category,
+    editStoreData.industry,
+    editStoreData.store_name
+  ]);
 
   const handleLocateMerchant = (mapRef, isEditing) => {
     if (!navigator.geolocation || !mapRef.current) return;
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { longitude, latitude } = pos.coords;
-        const lng = longitude.toFixed(6); const lat = latitude.toFixed(6);
-        mapRef.current.flyTo({ center: [lng, lat], zoom: 18.5, speed: 1.5 });
-        if (isEditing) {
-          let addressText = editStoreRef.current.addressText;
-          if (editStoreRef.current.showAddress) addressText = await fetchAddressFromCoords(lng, lat);
-          setEditStoreData(prev => ({ ...prev, lat, lng, addressText }));
-          if (editPinRef.current) editPinRef.current.setLngLat([lng, lat]);
+
+    setIsLocatingMerchant(true);
+
+    const handleSuccess = async (pos) => {
+      const { longitude, latitude } = pos.coords;
+      const lng = longitude.toFixed(6);
+      const lat = latitude.toFixed(6);
+
+      mapRef.current.once('moveend', () => setIsLocatingMerchant(false));
+      mapRef.current.flyTo({
+        center: [parseFloat(lng), parseFloat(lat)],
+        zoom: 18.5,
+        speed: 1.5,
+        essential: true
+      });
+
+      if (isEditing) {
+        let addressText = editStoreRef.current.addressText;
+        if (editStoreRef.current.showAddress) {
+          addressText = await fetchAddressFromCoords(lng, lat);
         }
-      },
-      (err) => alert("Could not access location. Check permissions."), { enableHighAccuracy: true }
+        setEditStoreData(prev => ({ ...prev, lat, lng, addressText }));
+        placeOrUpdateEditPin(
+          lng,
+          lat,
+          editStoreRef.current.store_category,
+          editStoreRef.current.industry,
+          editStoreRef.current.store_name
+        );
+      }
+
+      // Safety reset if map is already centered on those exact coordinates
+      setTimeout(() => setIsLocatingMerchant(false), 1500);
+    };
+
+    const handleError = (err) => {
+      console.warn('High accuracy failed, falling back to basic location...', err.message);
+
+      navigator.geolocation.getCurrentPosition(
+        handleSuccess,
+        (fallbackErr) => {
+          setIsLocatingMerchant(false);
+          if (navigator.permissions) {
+            navigator.permissions.query({ name: 'geolocation' }).then((result) => {
+              if (result.state === 'denied') {
+                setShowPermissionModal?.(true);
+              }
+            });
+          } else if (fallbackErr.code === 1) {
+            setShowPermissionModal?.(true);
+          }
+        },
+        { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+      );
+    };
+
+    navigator.geolocation.getCurrentPosition(
+      handleSuccess,
+      handleError,
+      { enableHighAccuracy: true, timeout: 5000, maximumAge: 0 }
     );
   };
 
@@ -742,7 +978,6 @@ export default function DashboardPage() {
     categoryOrder.forEach(cat => {
       const el = sectionRefs.current[cat];
       if (el) {
-        // 🚀 100px calculation offsets perfect for sticky tabs
         const distance = Math.abs(el.getBoundingClientRect().top - containerTop - 100); 
         if (distance < minDistance) { minDistance = distance; currentActive = cat; }
       }
@@ -753,32 +988,65 @@ export default function DashboardPage() {
   const scrollToCategory = (cat) => {
     const el = sectionRefs.current[cat]; const container = scrollContainerRef.current;
     if (el && container) {
-      // 🚀 Pinpoints exact pixel offset rather than general offsetTop 
       const containerTop = container.getBoundingClientRect().top;
       const elTop = el.getBoundingClientRect().top;
       const scrollPos = container.scrollTop + (elTop - containerTop) - 80;
       container.scrollTo({ top: scrollPos, behavior: 'smooth' });
     }
   };
-
   const handleDragEnd = async (event) => {
     const { active, over } = event;
-    if (over && active.id !== over.id) {
-      const newOrder = arrayMove(categoryOrder, categoryOrder.indexOf(active.id), categoryOrder.indexOf(over.id));
-      setCategoryOrder(newOrder); 
-      
-      // 🚀 INSTANT DB SYNC: Auto-save the new category order in the background
-      try {
-        const updatedTheme = { ...storeTheme, categoryOrder: newOrder };
-        await fetch(`${API_BASE_URL}/api/stores/${activeStore.id}/theme`, { 
-          method: 'PATCH', 
-          headers: await getAuthHeaders(), 
-          body: JSON.stringify({ theme_settings: updatedTheme }) 
-        });
-        setStoreTheme(updatedTheme);
-      } catch (err) { 
-        console.error("Failed to auto-save category order:", err);
-      }
+    if (!over || active.id === over.id) return;
+
+    const oldIndex = categoryOrder.indexOf(active.id);
+    const newIndex = categoryOrder.indexOf(over.id);
+    if (oldIndex === -1 || newIndex === -1) return;
+
+    const nextCategoryOrder = arrayMove(categoryOrder, oldIndex, newIndex);
+    setCategoryOrder(nextCategoryOrder);
+
+    try {
+      const updatedTheme = { ...storeTheme, categoryOrder: nextCategoryOrder, itemOrder };
+      await fetch(`${API_BASE_URL}/api/stores/${activeStore.id}/theme`, {
+        method: 'PATCH',
+        headers: await getAuthHeaders(),
+        body: JSON.stringify({ theme_settings: updatedTheme })
+      });
+      setStoreTheme(updatedTheme);
+    } catch (err) {
+      console.error("Failed to auto-save category order:", err);
+    }
+  };
+
+  const handleItemDragEnd = async (event, categoryItems) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+
+    const categoryIds = categoryItems.map(i => String(i.id));
+    const oldIndex = categoryIds.indexOf(String(active.id));
+    const newIndex = categoryIds.indexOf(String(over.id));
+    if (oldIndex === -1 || newIndex === -1) return;
+
+    const reorderedCategoryIds = arrayMove(categoryIds, oldIndex, newIndex);
+
+    // Replace only this category's slice inside the global itemOrder
+    let pointer = 0;
+    const nextItemOrder = itemOrder.map(id =>
+      categoryIds.includes(id) ? reorderedCategoryIds[pointer++] : id
+    );
+
+    setItemOrder(nextItemOrder);
+
+    try {
+      const updatedTheme = { ...storeTheme, categoryOrder, itemOrder: nextItemOrder };
+      await fetch(`${API_BASE_URL}/api/stores/${activeStore.id}/theme`, {
+        method: 'PATCH',
+        headers: await getAuthHeaders(),
+        body: JSON.stringify({ theme_settings: updatedTheme })
+      });
+      setStoreTheme(updatedTheme);
+    } catch (err) {
+      console.error("Failed to auto-save item order:", err);
     }
   };
 
@@ -907,8 +1175,6 @@ export default function DashboardPage() {
     }
   };
 
-  const handleLogout = async () => { await supabase.auth.signOut(); navigate('/'); };
-
   const handleBroadcastSubmit = async () => {
     if (!broadcastText.trim()) return alert("Please write a message first.");
     setIsBroadcasting(true);
@@ -932,7 +1198,6 @@ export default function DashboardPage() {
 
       if (insertError) throw insertError;
 
-      // Notify all followers of this store in real time
       const { data: followers } = await supabase
         .from('store_followers')
         .select('user_id')
@@ -996,18 +1261,20 @@ export default function DashboardPage() {
 
   const handleOpenEditModal = () => {
     try {
+      setOpenStoreDropdown(null);
+      const { lat: resolvedLat, lng: resolvedLng } = extractCoords(activeStore, editStoreData);
       setEditStoreData({ 
         ...editStoreData, 
         id: activeStore.id, 
-        store_name: activeStore.store_name, 
-        store_category: activeStore.store_category, 
+        store_name: (activeStore.store_name || '').slice(0, MAX_STORE_NAME), 
+        store_category: activeStore.store_category || '', 
         industry: activeStore.industry || '', 
-        description: activeStore.description || '', 
+        description: (activeStore.description || '').slice(0, MAX_STORE_DESC), 
         phone: activeStore.phone || '', 
         email: activeStore.email || '', 
         website: activeStore.website || '', 
-        lat: activeStore.lat, 
-        lng: activeStore.lng, 
+        lat: resolvedLat ?? '', 
+        lng: resolvedLng ?? '', 
         showPhone: !!activeStore.theme_settings?.showPhone, 
         showEmail: !!activeStore.theme_settings?.showEmail, 
         showWebsite: !!activeStore.theme_settings?.showWebsite, 
@@ -1016,26 +1283,37 @@ export default function DashboardPage() {
       });
       setIsEditStoreModalOpen(true);
     } catch (err) {
-      alert("Error loading store data. Check console for details.");
+      alert("Error loading store data.");
     }
   };
   
   const handleUpdateSettings = async (e) => {
-    e.preventDefault(); if (!editStoreData.lat || !editStoreData.lng) return alert("Please drop a pin on the map!"); setIsUploading(true);
+    e.preventDefault();
+    if (!editStoreData.lat || !editStoreData.lng) return alert("Please drop a pin on the map!");
+    if (!editStoreData.store_category) return alert("Please select a store category.");
+    if (!editStoreData.industry) return alert("Please select an industry.");
+
+    setIsUploading(true);
     try {
+      const cleanName = editStoreData.store_name.trim().slice(0, MAX_STORE_NAME);
+      const cleanDesc = editStoreData.description.trim().slice(0, MAX_STORE_DESC);
+      const numericLat = parseFloat(editStoreData.lat);
+      const numericLng = parseFloat(editStoreData.lng);
+
       const response = await fetch(`${API_BASE_URL}/api/stores/${editStoreData.id}`, {
         method: 'PATCH', headers: await getAuthHeaders(), 
         body: JSON.stringify({ 
-          store_name: editStoreData.store_name, store_category: editStoreData.store_category, industry: editStoreData.industry, description: editStoreData.description, 
-          phone: editStoreData.phone, email: editStoreData.email, website: editStoreData.website, lat: editStoreData.lat, lng: editStoreData.lng, location: `POINT(${editStoreData.lng} ${editStoreData.lat})`
+          store_name: cleanName, store_category: editStoreData.store_category, industry: editStoreData.industry, description: cleanDesc, 
+          phone: editStoreData.phone, email: editStoreData.email, website: editStoreData.website, lat: numericLat, lng: numericLng, location: `POINT(${numericLng} ${numericLat})`
         })
       });
       if (response.ok) {
         const updatedStore = await response.json();
         const themeUpdate = { ...storeTheme, categoryOrder, showPhone: editStoreData.showPhone, showEmail: editStoreData.showEmail, showWebsite: editStoreData.showWebsite, showAddress: editStoreData.showAddress, addressText: editStoreData.addressText };
         await fetch(`${API_BASE_URL}/api/stores/${editStoreData.id}/theme`, { method: 'PATCH', headers: await getAuthHeaders(), body: JSON.stringify({ theme_settings: themeUpdate }) });
-        const fullyUpdatedStore = { ...updatedStore, theme_settings: themeUpdate };
-        setStores(stores.map(s => s.id === fullyUpdatedStore.id ? { ...s, ...fullyUpdatedStore } : s)); setActiveStore({ ...activeStore, ...fullyUpdatedStore }); 
+        const fullyUpdatedStore = { ...updatedStore, lat: numericLat, lng: numericLng, theme_settings: themeUpdate };
+        setStores(stores.map(s => s.id === fullyUpdatedStore.id ? { ...s, ...fullyUpdatedStore } : s));
+        setActiveStore(prev => ({ ...prev, ...fullyUpdatedStore })); 
         setIsEditStoreModalOpen(false);
       }
     } catch (err) { alert("Failed to save settings."); } finally { setIsUploading(false); }
@@ -1072,7 +1350,6 @@ export default function DashboardPage() {
     } catch (err) { alert("Failed to delete store."); } finally { setIsUploading(false); }
   };
 
-  // 🚀 FIXED: Modal functions now handle arrays and parse JSON for variants
   const openAddModal = () => { setEditingItemId(null); setNewItem({ name: '', description: '', options: [], price: '', category: '', imageFile: null }); setCroppedPreview(null); setIsItemModalOpen(true); setIsCategoryDropdownOpen(false); };
   const closeItemModal = () => { setIsItemModalOpen(false); setEditingItemId(null); setNewItem({ name: '', description: '', options: [], price: '', category: '', imageFile: null }); setCroppedPreview(null); setIsCategoryDropdownOpen(false); };
   
@@ -1088,46 +1365,73 @@ export default function DashboardPage() {
     setIsCategoryDropdownOpen(false); 
   };
 
-  <input
-    type="file"
-    accept="image/jpeg,image/png,image/webp"
-    onChange={(e) => {
-      const file = e.target.files?.[0];
-      if (file && validateImageFile(file)) setBroadcastFile(file);
-      e.target.value = null;
-    }}
-    style={{ display: 'none' }}
-  />
-
   const handleAddItem = async (e) => {
-    e.preventDefault(); setIsUploading(true); let finalImageUrl = null;
+    e.preventDefault();
+    setIsUploading(true);
+    let finalImageUrl = null;
+
     if (newItem.imageFile) {
       if (editingItemId) {
-         const existingItem = items.find(i => i.id === editingItemId);
-         if (existingItem?.image_url) {
-            const oldPath = existingItem.image_url.split('/item-images/')[1];
-            if (oldPath) await supabase.storage.from('item-images').remove([oldPath]);
-         }
+        const existingItem = items.find(i => i.id === editingItemId);
+        if (existingItem?.image_url) {
+          const oldPath = existingItem.image_url.split('/item-images/')[1];
+          if (oldPath) await supabase.storage.from('item-images').remove([oldPath]);
+        }
       }
-      const fileName = `${Date.now()}.${newItem.imageFile.name.split('.').pop() || 'jpg'}`; 
+      const fileName = `${Date.now()}.${newItem.imageFile.name.split('.').pop() || 'jpg'}`;
       const filePath = `${activeStore.id}/${fileName}`;
-      await supabase.storage.from('item-images').upload(filePath, newItem.imageFile); 
+      await supabase.storage.from('item-images').upload(filePath, newItem.imageFile);
       finalImageUrl = supabase.storage.from('item-images').getPublicUrl(filePath).data.publicUrl;
     }
+
     if (editingItemId && !newItem.imageFile) {
       const existingItem = items.find(i => i.id === editingItemId);
       finalImageUrl = existingItem?.image_url;
     }
-    
-    // 🚀 FIXED: Stringify the options array to JSON before sending to the database
-    const payload = { item_name: newItem.name, description: newItem.description, options: JSON.stringify(newItem.options), price: parseFloat(newItem.price), image_url: finalImageUrl, item_category: newItem.category };
-    
+
+    const hasOptions = Array.isArray(newItem.options) && newItem.options.length > 0;
+    let resolvedPrice = parseFloat(newItem.price) || 0;
+
+    if (hasOptions) {
+      const optionPrices = newItem.options.flatMap(group =>
+        (group.choices || [])
+          .map(c => parseFloat(c.priceDiff))
+          .filter(n => Number.isFinite(n) && n > 0)
+      );
+      resolvedPrice = optionPrices.length > 0 ? Math.min(...optionPrices) : 0;
+    }
+
+    const payload = {
+      item_name: newItem.name.trim().slice(0, MAX_ITEM_NAME),
+      description: newItem.description.trim().slice(0, MAX_ITEM_DESC),
+      options: JSON.stringify(newItem.options || []),
+      price: resolvedPrice,
+      image_url: finalImageUrl,
+      item_category: newItem.category.trim().slice(0, 40)
+    };
+
     if (editingItemId) {
-      const response = await fetch(`${API_BASE_URL}/api/items/${editingItemId}`, { method: 'PATCH', headers: await getAuthHeaders(), body: JSON.stringify(payload) });
-      if (response.ok) { const updatedItem = await response.json(); setItems(items.map(i => i.id === editingItemId ? updatedItem : i)); closeItemModal(); }
+      const response = await fetch(`${API_BASE_URL}/api/items/${editingItemId}`, {
+        method: 'PATCH',
+        headers: await getAuthHeaders(),
+        body: JSON.stringify(payload)
+      });
+      if (response.ok) {
+        const updatedItem = await response.json();
+        setItems(items.map(i => i.id === editingItemId ? updatedItem : i));
+        closeItemModal();
+      }
     } else {
-      const response = await fetch(`${API_BASE_URL}/api/items`, { method: 'POST', headers: await getAuthHeaders(), body: JSON.stringify({ store_id: activeStore.id, ...payload }) });
-      if (response.ok) { const addedItem = await response.json(); setItems([addedItem, ...items]); closeItemModal(); }
+      const response = await fetch(`${API_BASE_URL}/api/items`, {
+        method: 'POST',
+        headers: await getAuthHeaders(),
+        body: JSON.stringify({ store_id: activeStore.id, ...payload })
+      });
+      if (response.ok) {
+        const addedItem = await response.json();
+        setItems([addedItem, ...items]);
+        closeItemModal();
+      }
     }
     setIsUploading(false);
   };
@@ -1136,7 +1440,6 @@ export default function DashboardPage() {
     if (!window.confirm(`Delete "${itemName}" permanently?`)) return;
     
     try {
-      // 1. Delete image from Supabase Storage first
       const itemToDelete = items.find(i => i.id === itemId);
       if (itemToDelete?.image_url) {
          const oldPath = itemToDelete.image_url.split('/item-images/')[1];
@@ -1146,7 +1449,6 @@ export default function DashboardPage() {
          }
       }
       
-      // 2. Delete item from PostgreSQL Database
       const response = await fetch(`${API_BASE_URL}/api/items/${itemId}`, { 
         method: 'DELETE', 
         headers: await getAuthHeaders(true) 
@@ -1156,7 +1458,6 @@ export default function DashboardPage() {
         setItems(items.filter(item => item.id !== itemId)); 
         if (editingItemId === itemId) closeItemModal(); 
       } else {
-        // 🚀 FIXED: Now explicitly catches and alerts backend rejections
         const errorData = await response.json();
         alert(`Server refused to delete: ${errorData.error || 'Unknown error'}`);
       }
@@ -1247,7 +1548,21 @@ export default function DashboardPage() {
     if (action === 'premium') setIsUpgradeModalOpen(true);
   };
 
-  const groupedItems = items.reduce((groups, item) => { const category = item.item_category || 'Uncategorized'; if (!groups[category]) groups[category] = []; groups[category].push(item); return groups; }, {});
+  const sortedItems = [...items].sort((a, b) => {
+    const idxA = itemOrder.indexOf(String(a.id));
+    const idxB = itemOrder.indexOf(String(b.id));
+    if (idxA === -1 && idxB === -1) return 0;
+    if (idxA === -1) return 1;
+    if (idxB === -1) return -1;
+    return idxA - idxB;
+  });
+
+  const groupedItems = sortedItems.reduce((groups, item) => {
+    const category = item.item_category || 'Uncategorized';
+    if (!groups[category]) groups[category] = [];
+    groups[category].push(item);
+    return groups;
+  }, {});
   const isMenuLocked = !subscription || 
                        subscription.plan_type === 'free' || 
                        subscription.status !== 'active' || 
@@ -1257,7 +1572,6 @@ export default function DashboardPage() {
   const avgRating = reviewCount > 0 ? (storeReviews.reduce((sum, r) => sum + r.rating, 0) / reviewCount).toFixed(1) : 0;
   const fallbackColor = CATEGORY_COLORS[activeStore?.store_category] || '#1E293B';
 
-  // 🚀 Helper to safely parse and display JSON variants as smart badges
   const renderOptionsSummary = (optionsString) => {
     if (!optionsString) return null;
     try {
@@ -1273,7 +1587,6 @@ export default function DashboardPage() {
         </div>
       );
     } catch (e) {
-      // Fallback in case old plain text data exists
       return <div style={{ marginTop: '8px', fontSize: '11px', color: storeTheme.primaryColor, fontWeight: '700', backgroundColor: 'var(--surface-hover)', padding: '4px 8px', borderRadius: '6px', display: 'inline-block' }}>{optionsString}</div>;
     }
   };
@@ -1290,17 +1603,26 @@ export default function DashboardPage() {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%', backgroundColor: 'var(--bg-color)', fontFamily: 'var(--font-main)', overflowY: 'auto', position: 'relative' }}>
+    <div className="custom-scrollbar" style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%', backgroundColor: 'var(--bg-color)', fontFamily: 'var(--font-main)', overflowY: 'auto', position: 'relative' }}>
       
       <style>{`
         .mapboxgl-ctrl-bottom-left, .mapboxgl-ctrl-bottom-right, .mapboxgl-ctrl-logo, .mapboxgl-ctrl-attrib { display: none !important; }
         
-        /* 🚀 FIXED: Brand Colored Scrollbars */
+        /* Brand Blue Scrollbars */
+        .custom-scrollbar {
+          scrollbar-width: thin;
+          scrollbar-color: #2563EB transparent;
+        }
         .custom-scrollbar::-webkit-scrollbar { height: 6px; width: 6px; display: block; }
-        .custom-scrollbar::-webkit-scrollbar-track { background: var(--surface-hover); border-radius: 4px; }
-        .custom-scrollbar::-webkit-scrollbar-thumb { background: var(--brand-primary, #1877F2); border-radius: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; border-radius: 999px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #2563EB; border-radius: 999px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #1D4ED8; }
+
+        @keyframes spin {
+          to { transform: rotate(360deg); }
+        }
         
-        /* 🚀 FIXED: Dynamic Sticky Top */
+        /* Dynamic Sticky Top */
         .sticky-category-tabs { top: -30px; }
         
         /* STRICT CSS ISOLATION FOR RESPONSIVE DASHBOARD */
@@ -1323,11 +1645,9 @@ export default function DashboardPage() {
         <div style={{ position: 'fixed', inset: 0, zIndex: 9999, backgroundColor: 'rgba(15,23,42,0.95)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '20px', backdropFilter: 'blur(5px)' }}>
             <div style={{ width: '100%', maxWidth: '800px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px', color: 'white' }}>
             <div>
-              {/* 🚀 FIXED: Title changed to 1:1 */}
               <h3 style={{ margin: 0, fontSize: '18px', fontWeight: '800' }}>
                 {cropType === 'cover' ? 'Adjust Cover Photo (3:1)' : 'Adjust Image (1:1)'}
               </h3>
-              {/* 🚀 FIXED: Helper text updated to 800x800 */}
               <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: '#94A3B8', fontWeight: '600' }}>
                 {cropType === 'cover' ? 'Recommended size: 1200 x 400 pixels for best quality.' : cropType === 'logo' ? 'Recommended size: 400 x 400 pixels. Position your logo inside the circle.' : 'Recommended size: 800 x 800 pixels for best quality.'}
               </p>
@@ -1352,7 +1672,6 @@ export default function DashboardPage() {
           
           <div style={{ display: 'flex', gap: '20px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center', backgroundColor: 'var(--surface-color)', padding: '15px 30px', borderRadius: '50px', boxShadow: '0 10px 25px rgba(0,0,0,0.2)' }}>
             <span style={{ fontSize: '13px', fontWeight: '800', color: 'var(--text-muted)' }}>Zoom</span>
-            {/* 🚀 FIXED: Step changed from 0.1 to 0.01 for ultra-precise zooming */}
             <input type="range" value={zoom} min={1} max={2} step={0.001} onChange={(e) => setZoom(Number(e.target.value))} style={{ width: '200px', accentColor: 'var(--brand-primary)' }} />
             <div style={{ width: '1px', height: '24px', backgroundColor: 'var(--border-color)', margin: '0 5px' }} />
             <button onClick={() => { setImageToCrop(null); setZoom(1); }} style={{ padding: '10px 20px', backgroundColor: 'var(--surface-hover)', color: 'var(--text-muted)', border: 'none', borderRadius: '24px', fontWeight: 'bold', cursor: 'pointer' }}>Cancel</button>
@@ -1361,7 +1680,7 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* --- MODALS (Voucher, Upgrade, Schedule, Edit Store, Item, Delete, QR) --- */}
+      {/* --- MODALS --- */}
       
       {isVoucherModalOpen && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 1000, backgroundColor: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '20px' }}>
@@ -1435,8 +1754,15 @@ export default function DashboardPage() {
       )}
 
       {isEditStoreModalOpen && activeStore && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 1000, backgroundColor: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '20px' }}>
-          <div style={{ backgroundColor: 'var(--surface-color)', padding: '30px', borderRadius: '20px', width: '100%', maxWidth: '600px', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)' }}>
+        <div
+          onClick={() => setOpenStoreDropdown(null)}
+          style={{ position: 'fixed', inset: 0, zIndex: 1000, backgroundColor: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '20px' }}
+        >
+          <div
+            className="custom-scrollbar"
+            onClick={(e) => e.stopPropagation()}
+            style={{ backgroundColor: 'var(--surface-color)', padding: '30px', borderRadius: '20px', width: '100%', maxWidth: '600px', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)' }}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
               <h2 style={{ margin: 0, fontSize: '20px', color: 'var(--text-main)', fontWeight: '800', display: 'flex', alignItems: 'center', gap: '8px' }}><MdSettings color="var(--brand-primary)" /> Edit Store Profile</h2>
               <button onClick={() => setIsEditStoreModalOpen(false)} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', fontSize: '24px', cursor: 'pointer', lineHeight: '1' }}><MdClose /></button>
@@ -1444,30 +1770,211 @@ export default function DashboardPage() {
             
             <form onSubmit={handleUpdateSettings} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '5px' }}>Store Name</label>
-                <input type="text" placeholder="Store Name" required value={editStoreData.store_name} onChange={(e) => setEditStoreData({...editStoreData, store_name: e.target.value})} style={{ padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', width: '100%', boxSizing: 'border-box' }} />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Store Name</label>
+                  <span style={{ fontSize: '11px', fontWeight: '700', fontVariantNumeric: 'tabular-nums', color: editStoreData.store_name.length >= MAX_STORE_NAME ? '#EF4444' : 'var(--text-muted)' }}>
+                    {editStoreData.store_name.length} / {MAX_STORE_NAME}
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Store Name"
+                  required
+                  maxLength={MAX_STORE_NAME}
+                  value={editStoreData.store_name}
+                  onChange={(e) => setEditStoreData({ ...editStoreData, store_name: e.target.value.slice(0, MAX_STORE_NAME) })}
+                  style={{ padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', width: '100%', boxSizing: 'border-box', fontSize: '15px', outline: 'none' }}
+                />
               </div>
               
               <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                <div style={{ flex: '1 1 200px' }}>
+                <div style={{ flex: '1 1 200px', position: 'relative' }}>
                   <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '5px' }}>Category</label>
-                  <select required value={editStoreData.store_category} onChange={(e) => setEditStoreData({...editStoreData, store_category: e.target.value, industry: ''})} style={{ width: '100%', padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box' }}>
-                    <option value="" disabled>Select Category</option>
-                    {Object.keys(BUSINESS_TAXONOMY).map(cat => <option key={cat} value={cat}>{cat}</option>)}
-                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setOpenStoreDropdown(openStoreDropdown === 'category' ? null : 'category')}
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      border: openStoreDropdown === 'category' ? '1.5px solid #2563EB' : '1px solid var(--border-color)',
+                      backgroundColor: 'var(--bg-color)',
+                      color: editStoreData.store_category ? 'var(--text-main)' : 'var(--text-muted)',
+                      borderRadius: '10px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '8px',
+                      cursor: 'pointer',
+                      fontSize: '14px',
+                      fontWeight: '600',
+                      textAlign: 'left',
+                      transition: 'border-color 0.15s'
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {editStoreData.store_category || 'Select Category'}
+                    </span>
+                    <MdExpandMore
+                      size={20}
+                      color="var(--text-muted)"
+                      style={{ flexShrink: 0, transform: openStoreDropdown === 'category' ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 0.2s' }}
+                    />
+                  </button>
+
+                  {openStoreDropdown === 'category' && (
+                    <div
+                      className="custom-scrollbar"
+                      style={{
+                        position: 'absolute',
+                        top: 'calc(100% + 6px)',
+                        left: 0,
+                        right: 0,
+                        backgroundColor: 'var(--surface-color)',
+                        border: '1px solid var(--border-color)',
+                        borderRadius: '12px',
+                        boxShadow: '0 12px 28px rgba(0,0,0,0.18)',
+                        zIndex: 120,
+                        maxHeight: '210px',
+                        overflowY: 'auto',
+                        padding: '6px'
+                      }}
+                    >
+                      {Object.keys(BUSINESS_TAXONOMY).map(cat => {
+                        const isSelected = editStoreData.store_category === cat;
+                        return (
+                          <div
+                            key={cat}
+                            onClick={() => {
+                              setEditStoreData({ ...editStoreData, store_category: cat, industry: '' });
+                              setOpenStoreDropdown('industry');
+                            }}
+                            onMouseEnter={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'var(--surface-hover)'; }}
+                            onMouseLeave={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'transparent'; }}
+                            style={{
+                              padding: '10px 12px',
+                              borderRadius: '8px',
+                              cursor: 'pointer',
+                              fontSize: '13.5px',
+                              fontWeight: isSelected ? '800' : '600',
+                              color: isSelected ? '#2563EB' : 'var(--text-main)',
+                              backgroundColor: isSelected ? 'rgba(37, 99, 235, 0.1)' : 'transparent',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              transition: 'background-color 0.15s'
+                            }}
+                          >
+                            <span>{cat}</span>
+                            {isSelected && <MdCheck size={16} color="#2563EB" />}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-                <div style={{ flex: '1 1 200px' }}>
+
+                <div style={{ flex: '1 1 200px', position: 'relative' }}>
                   <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '5px' }}>Industry</label>
-                  <select required value={editStoreData.industry} onChange={(e) => setEditStoreData({...editStoreData, industry: e.target.value})} style={{ width: '100%', padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box' }} disabled={!editStoreData.store_category}>
-                    <option value="" disabled>Select Industry</option>
-                    {editStoreData.store_category && BUSINESS_TAXONOMY[editStoreData.store_category]?.map(ind => <option key={ind} value={ind}>{ind}</option>)}
-                  </select>
+                  <button
+                    type="button"
+                    disabled={!editStoreData.store_category}
+                    onClick={() => setOpenStoreDropdown(openStoreDropdown === 'industry' ? null : 'industry')}
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      border: openStoreDropdown === 'industry' ? '1.5px solid #2563EB' : '1px solid var(--border-color)',
+                      backgroundColor: 'var(--bg-color)',
+                      color: editStoreData.industry ? 'var(--text-main)' : 'var(--text-muted)',
+                      borderRadius: '10px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '8px',
+                      cursor: editStoreData.store_category ? 'pointer' : 'not-allowed',
+                      opacity: editStoreData.store_category ? 1 : 0.6,
+                      fontSize: '14px',
+                      fontWeight: '600',
+                      textAlign: 'left',
+                      transition: 'border-color 0.15s'
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {editStoreData.industry || 'Select Industry'}
+                    </span>
+                    <MdExpandMore
+                      size={20}
+                      color="var(--text-muted)"
+                      style={{ flexShrink: 0, transform: openStoreDropdown === 'industry' ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 0.2s' }}
+                    />
+                  </button>
+
+                  {openStoreDropdown === 'industry' && editStoreData.store_category && (
+                    <div
+                      className="custom-scrollbar"
+                      style={{
+                        position: 'absolute',
+                        top: 'calc(100% + 6px)',
+                        left: 0,
+                        right: 0,
+                        backgroundColor: 'var(--surface-color)',
+                        border: '1px solid var(--border-color)',
+                        borderRadius: '12px',
+                        boxShadow: '0 12px 28px rgba(0,0,0,0.18)',
+                        zIndex: 120,
+                        maxHeight: '210px',
+                        overflowY: 'auto',
+                        padding: '6px'
+                      }}
+                    >
+                      {(BUSINESS_TAXONOMY[editStoreData.store_category] || []).map(ind => {
+                        const isSelected = editStoreData.industry === ind;
+                        return (
+                          <div
+                            key={ind}
+                            onClick={() => {
+                              setEditStoreData({ ...editStoreData, industry: ind });
+                              setOpenStoreDropdown(null);
+                            }}
+                            onMouseEnter={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'var(--surface-hover)'; }}
+                            onMouseLeave={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'transparent'; }}
+                            style={{
+                              padding: '10px 12px',
+                              borderRadius: '8px',
+                              cursor: 'pointer',
+                              fontSize: '13.5px',
+                              fontWeight: isSelected ? '800' : '600',
+                              color: isSelected ? '#2563EB' : 'var(--text-main)',
+                              backgroundColor: isSelected ? 'rgba(37, 99, 235, 0.1)' : 'transparent',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              transition: 'background-color 0.15s'
+                            }}
+                          >
+                            <span>{ind}</span>
+                            {isSelected && <MdCheck size={16} color="#2563EB" />}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '5px' }}>Store Description</label>
-                <textarea placeholder="Store Description (Optional)" value={editStoreData.description} onChange={(e) => setEditStoreData({...editStoreData, description: e.target.value})} style={{ padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', width: '100%', boxSizing: 'border-box', minHeight: '80px', fontFamily: 'inherit' }} />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Store Description</label>
+                  <span style={{ fontSize: '11px', fontWeight: '700', fontVariantNumeric: 'tabular-nums', color: editStoreData.description.length >= MAX_STORE_DESC ? '#EF4444' : editStoreData.description.length >= 220 ? '#F59E0B' : 'var(--text-muted)' }}>
+                    {editStoreData.description.length} / {MAX_STORE_DESC}
+                  </span>
+                </div>
+                <textarea
+                  placeholder="Store Description (Optional)"
+                  maxLength={MAX_STORE_DESC}
+                  value={editStoreData.description}
+                  onChange={(e) => setEditStoreData({ ...editStoreData, description: e.target.value.slice(0, MAX_STORE_DESC) })}
+                  style={{ padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', width: '100%', boxSizing: 'border-box', minHeight: '84px', fontFamily: 'inherit', fontSize: '14px', lineHeight: '1.5', resize: 'vertical', outline: 'none' }}
+                />
               </div>
               
               <div style={{ padding: '15px', backgroundColor: 'var(--surface-hover)', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
@@ -1503,12 +2010,39 @@ export default function DashboardPage() {
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '8px' }}>Store Location (Drag map to move pin)</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Store Location (Click map or drag pin)</label>
+                  {editStoreData.lat && editStoreData.lng && (
+                    <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                      {Number(editStoreData.lat).toFixed(5)}, {Number(editStoreData.lng).toFixed(5)}
+                    </span>
+                  )}
+                </div>
                 <div style={{ position: 'relative', width: '100%', height: '240px', borderRadius: '12px', overflow: 'hidden', border: '1px solid var(--border-color)' }}>
                   <div ref={editMapContainer} style={{ position: 'absolute', inset: 0 }} />
                   <div style={{ position: 'absolute', bottom: '10px', right: '10px', zIndex: 10 }}>
-                    <button type="button" onClick={() => handleLocateMerchant(editMap, true)} style={{ width: '36px', height: '36px', backgroundColor: 'var(--surface-color)', borderRadius: '50%', display: 'flex', justifyContent: 'center', alignItems: 'center', border: 'none', boxShadow: '0 4px 10px rgba(0,0,0,0.15)', cursor: 'pointer' }}><MdOutlineNearMe size={20} color="var(--brand-primary)" style={{ transform: 'translate(-1px, 1px)' }} /></button>
-                  </div>
+                  <button
+                    type="button"
+                    title="Locate Me"
+                    disabled={isLocatingMerchant}
+                    onClick={() => handleLocateMerchant(editMap, true)}
+                    style={{
+                      width: '36px',
+                      height: '36px',
+                      backgroundColor: 'var(--surface-color)',
+                      borderRadius: '50%',
+                      display: 'flex',
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      border: 'none',
+                      boxShadow: '0 4px 10px rgba(0,0,0,0.15)',
+                      cursor: isLocatingMerchant ? 'wait' : 'pointer',
+                      opacity: isLocatingMerchant ? 0.7 : 1
+                    }}
+                  >
+                    <MdOutlineNearMe size={20} color="var(--brand-primary)" style={{ transform: 'translate(-1px, 1px)' }} />
+                  </button>
+                </div>
                 </div>
               </div>
 
@@ -1527,92 +2061,314 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* 🚀 FIXED: ITEM MODAL (With Options Field & 1:1 Preview) */}
-      {isItemModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 1000, backgroundColor: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', padding: '20px', overflowY: 'auto' }}>
-          <div style={{ backgroundColor: 'var(--surface-color)', padding: '30px', borderRadius: '20px', width: '100%', maxWidth: '600px', margin: '40px auto', position: 'relative', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-              <h2 style={{ margin: 0, fontSize: '20px', color: 'var(--text-main)', fontWeight: '800', display: 'flex', alignItems: 'center', gap: '8px' }}>{editingItemId ? <><MdEdit color="var(--brand-primary)" /> Edit Item</> : <><MdAdd color="var(--brand-primary)" /> Add New Item</>}</h2>
-              <button onClick={closeItemModal} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', fontSize: '24px', cursor: 'pointer', lineHeight: '1' }}><MdClose /></button>
-            </div>
-            <form onSubmit={handleAddItem} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-              <div style={{ display: 'flex', gap: '15px', flexWrap: 'wrap' }}>
-                <div style={{ flex: '2 1 200px' }}><label style={{ display: 'block', fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '4px' }}>Item Name</label><input type="text" placeholder="Item Name" required value={newItem.name} onChange={(e) => setNewItem({...newItem, name: e.target.value})} style={{ width: '100%', padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box' }} /></div>
-                <div style={{ flex: '1 1 100px' }}><label style={{ display: 'block', fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '4px' }}>Price (₱)</label><input type="number" step="0.01" placeholder="Price" required value={newItem.price} onChange={(e) => setNewItem({...newItem, price: e.target.value})} style={{ width: '100%', padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box' }} /></div>
+      {/* ITEM MODAL */}
+      {isItemModalOpen && (() => {
+        const hasOptionGroups = Array.isArray(newItem.options) && newItem.options.length > 0;
+        const optionPrices = hasOptionGroups
+          ? newItem.options.flatMap(g =>
+              (g.choices || [])
+                .map(c => parseFloat(c.priceDiff))
+                .filter(n => Number.isFinite(n) && n > 0)
+            )
+          : [];
+        const derivedMinPrice = optionPrices.length > 0 ? Math.min(...optionPrices).toFixed(2) : '';
+
+        return (
+          <div
+            onClick={closeItemModal}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 1000,
+              backgroundColor: 'rgba(0,0,0,0.6)',
+              display: 'flex',
+              justifyContent: 'center',
+              alignItems: 'center',
+              padding: '16px'
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                backgroundColor: 'var(--surface-color)',
+                borderRadius: '20px',
+                width: '100%',
+                maxWidth: '540px',
+                maxHeight: '88vh',
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                boxShadow: '0 20px 35px rgba(0,0,0,0.2)'
+              }}
+            >
+              {/* Pinned Header */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '16px 22px', borderBottom: '1px solid var(--border-color)', flexShrink: 0 }}>
+                <h2 style={{ margin: 0, fontSize: '18px', color: 'var(--text-main)', fontWeight: '800', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  {editingItemId ? <><MdEdit color="var(--brand-primary)" /> Edit Item</> : <><MdAdd color="var(--brand-primary)" /> Add New Item</>}
+                </h2>
+                <button type="button" onClick={closeItemModal} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', fontSize: '22px', cursor: 'pointer', lineHeight: '1', display: 'flex', alignItems: 'center' }}>
+                  <MdClose />
+                </button>
               </div>
-              <div style={{ display: 'flex', gap: '15px', flexWrap: 'wrap' }}>
-                <div style={{ flex: '2 1 200px' }}><label style={{ display: 'block', fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '4px' }}>Description (Optional)</label><input type="text" placeholder="Brief details about the item..." value={newItem.description} onChange={(e) => setNewItem({...newItem, description: e.target.value})} style={{ width: '100%', padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box' }} /></div>
-                <div style={{ flex: '1 1 150px' }}>
-                  <label style={{ display: 'block', fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '4px' }}>Category Menu</label>
-                  <div style={{ position: 'relative', width: '100%' }}>
-                    <input type="text" placeholder="e.g. Main Dish" required value={newItem.category} onChange={(e) => { setNewItem({...newItem, category: e.target.value}); setIsCategoryDropdownOpen(true); }} onFocus={() => setIsCategoryDropdownOpen(true)} onBlur={() => setTimeout(() => setIsCategoryDropdownOpen(false), 200)} style={{ width: '100%', padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box' }} />
-                    {isCategoryDropdownOpen && (
-                      <div className="custom-scrollbar" style={{ position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '4px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '10px', boxShadow: '0 4px 15px rgba(0,0,0,0.1)', zIndex: 100, maxHeight: '160px', overflowY: 'auto' }}>
-                        {categoryOrder.map(cat => (
-                          <div key={cat} onMouseDown={(e) => { e.preventDefault(); setNewItem({...newItem, category: cat}); setIsCategoryDropdownOpen(false); }} style={{ padding: '10px 14px', cursor: 'pointer', fontSize: '13px', fontWeight: '700', borderBottom: '1px solid var(--border-color)', color: 'var(--text-main)', transition: 'background-color 0.2s' }} onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'var(--surface-hover)'} onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}>
-                            {cat}
+
+              {/* Scrollable Form Body */}
+              <form onSubmit={handleAddItem} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+                <div className="custom-scrollbar" style={{ padding: '16px 22px', overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  
+                  {/* Name & Price Row */}
+                  <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ flex: '2 1 200px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                        <label style={{ fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Item Name</label>
+                        <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                          {newItem.name.length} / {MAX_ITEM_NAME}
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        placeholder="Item Name"
+                        required
+                        maxLength={MAX_ITEM_NAME}
+                        value={newItem.name}
+                        onChange={(e) => setNewItem({ ...newItem, name: e.target.value.slice(0, MAX_ITEM_NAME) })}
+                        style={{ width: '100%', padding: '10px 12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box', fontSize: '14.5px', outline: 'none' }}
+                      />
+                    </div>
+
+                    <div style={{ flex: '1 1 125px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                        <label style={{ fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Price (₱)</label>
+                        {hasOptionGroups && (
+                          <span style={{ fontSize: '10px', fontWeight: '700', color: 'var(--brand-primary)' }}>Via Options</span>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        disabled={hasOptionGroups}
+                        required={!hasOptionGroups}
+                        placeholder={hasOptionGroups ? 'Set below' : '0.00'}
+                        value={hasOptionGroups ? derivedMinPrice : newItem.price}
+                        onChange={(e) => setNewItem({ ...newItem, price: e.target.value })}
+                        title={hasOptionGroups ? 'Price is controlled by your option choices below' : ''}
+                        style={{
+                          width: '100%',
+                          padding: '10px 12px',
+                          border: '1px solid var(--border-color)',
+                          backgroundColor: hasOptionGroups ? 'var(--surface-hover)' : 'var(--bg-color)',
+                          color: hasOptionGroups ? 'var(--text-muted)' : 'var(--text-main)',
+                          borderRadius: '10px',
+                          boxSizing: 'border-box',
+                          fontSize: '14.5px',
+                          outline: 'none',
+                          cursor: hasOptionGroups ? 'not-allowed' : 'text',
+                          opacity: hasOptionGroups ? 0.75 : 1
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Description */}
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                      <label style={{ fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Description (Optional)</label>
+                      <span
+                        style={{
+                          fontSize: '11px',
+                          fontWeight: '700',
+                          fontVariantNumeric: 'tabular-nums',
+                          color: newItem.description.length >= MAX_ITEM_DESC
+                            ? '#EF4444'
+                            : newItem.description.length >= 140
+                            ? '#F59E0B'
+                            : 'var(--text-muted)'
+                        }}
+                      >
+                        {newItem.description.length} / {MAX_ITEM_DESC}
+                      </span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      maxLength={MAX_ITEM_DESC}
+                      placeholder="Brief details about the item (e.g. Serving size, main ingredients)..."
+                      value={newItem.description}
+                      onChange={(e) => setNewItem({ ...newItem, description: e.target.value.slice(0, MAX_ITEM_DESC) })}
+                      style={{
+                        width: '100%',
+                        padding: '10px 12px',
+                        border: '1px solid var(--border-color)',
+                        backgroundColor: 'var(--bg-color)',
+                        color: 'var(--text-main)',
+                        borderRadius: '10px',
+                        boxSizing: 'border-box',
+                        fontSize: '14px',
+                        fontFamily: 'inherit',
+                        resize: 'none',
+                        lineHeight: '1.4',
+                        outline: 'none'
+                      }}
+                    />
+                  </div>
+
+                  {/* Category Menu */}
+                  <div>
+                    <label style={{ display: 'block', fontSize: '11px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '4px' }}>Category Menu</label>
+                    <div style={{ position: 'relative', width: '100%' }}>
+                      <input
+                        type="text"
+                        placeholder="e.g. Main Dish"
+                        required
+                        maxLength={40}
+                        value={newItem.category}
+                        onChange={(e) => { setNewItem({ ...newItem, category: e.target.value }); setIsCategoryDropdownOpen(true); }}
+                        onFocus={() => setIsCategoryDropdownOpen(true)}
+                        onBlur={() => setTimeout(() => setIsCategoryDropdownOpen(false), 200)}
+                        style={{ width: '100%', padding: '10px 12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', boxSizing: 'border-box', fontSize: '14.5px', outline: 'none' }}
+                      />
+                      {isCategoryDropdownOpen && categoryOrder.length > 0 && (
+                        <div className="custom-scrollbar" style={{ position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '4px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '10px', boxShadow: '0 4px 15px rgba(0,0,0,0.25)', zIndex: 100, maxHeight: '140px', overflowY: 'auto' }}>
+                          {categoryOrder.map(cat => (
+                            <div
+                              key={cat}
+                              onMouseDown={(e) => { e.preventDefault(); setNewItem({ ...newItem, category: cat }); setIsCategoryDropdownOpen(false); }}
+                              style={{ padding: '9px 12px', cursor: 'pointer', fontSize: '13px', fontWeight: '700', borderBottom: '1px solid var(--border-color)', color: 'var(--text-main)', transition: 'background-color 0.2s' }}
+                              onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'var(--surface-hover)'}
+                              onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
+                            >
+                              {cat}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Product Options & Add-ons */}
+                  <div style={{ backgroundColor: 'var(--surface-hover)', padding: '12px', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                      <label style={{ fontSize: '12.5px', fontWeight: '800', color: 'var(--text-main)' }}>Product Options & Add-ons</label>
+                      <button
+                        type="button"
+                        onClick={() => setNewItem({ ...newItem, options: [...(newItem.options || []), { name: '', choices: [{ name: '', priceDiff: '' }] }] })}
+                        style={{ padding: '5px 10px', backgroundColor: 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '8px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        <MdAdd size={14} /> Add Option Group
+                      </button>
+                    </div>
+
+                    {(newItem.options || []).map((optGroup, gIndex) => (
+                      <div key={gIndex} style={{ backgroundColor: 'var(--bg-color)', padding: '10px', borderRadius: '10px', border: '1px solid var(--border-color)', marginBottom: '8px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
+                          <input
+                            type="text"
+                            placeholder="Group Name (e.g. Size, Color, Extras)"
+                            value={optGroup.name}
+                            onChange={e => { const newOpts = [...newItem.options]; newOpts[gIndex].name = e.target.value; setNewItem({ ...newItem, options: newOpts }); }}
+                            style={{ flexGrow: 1, padding: '7px 10px', border: '1px solid var(--border-color)', borderRadius: '6px', backgroundColor: 'var(--surface-color)', color: 'var(--text-main)', fontSize: '13px', fontWeight: '800', outline: 'none' }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => { const newOpts = [...newItem.options]; newOpts.splice(gIndex, 1); setNewItem({ ...newItem, options: newOpts }); }}
+                            style={{ color: '#EF4444', background: 'var(--surface-color)', border: '1px solid var(--border-color)', padding: '7px', borderRadius: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                          >
+                            <MdDelete size={15} />
+                          </button>
+                        </div>
+
+                        {optGroup.choices.map((choice, cIndex) => (
+                          <div key={cIndex} style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '6px', paddingLeft: '6px' }}>
+                            <input
+                              type="text"
+                              placeholder="Choice (e.g. Large, Red)"
+                              value={choice.name}
+                              onChange={e => { const newOpts = [...newItem.options]; newOpts[gIndex].choices[cIndex].name = e.target.value; setNewItem({ ...newItem, options: newOpts }); }}
+                              style={{ flex: 2, padding: '7px 10px', border: '1px solid var(--border-color)', borderRadius: '6px', backgroundColor: 'var(--surface-color)', color: 'var(--text-main)', fontSize: '13px', outline: 'none' }}
+                            />
+                            <div style={{ display: 'flex', alignItems: 'center', flex: 1, backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '6px', overflow: 'hidden' }}>
+                              <span style={{ padding: '0 8px', color: 'var(--text-muted)', fontSize: '12px', fontWeight: 'bold' }}>₱</span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                placeholder="Price"
+                                value={choice.priceDiff}
+                                onChange={e => { const newOpts = [...newItem.options]; newOpts[gIndex].choices[cIndex].priceDiff = e.target.value; setNewItem({ ...newItem, options: newOpts }); }}
+                                style={{ width: '100%', padding: '7px 4px 7px 0', border: 'none', background: 'transparent', color: 'var(--text-main)', fontSize: '13px', outline: 'none' }}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => { const newOpts = [...newItem.options]; newOpts[gIndex].choices.splice(cIndex, 1); setNewItem({ ...newItem, options: newOpts }); }}
+                              style={{ color: 'var(--text-muted)', background: 'none', border: 'none', cursor: 'pointer', padding: '4px', display: 'flex', alignItems: 'center' }}
+                            >
+                              <MdClose size={16} />
+                            </button>
                           </div>
                         ))}
+
+                        <button
+                          type="button"
+                          onClick={() => { const newOpts = [...newItem.options]; newOpts[gIndex].choices.push({ name: '', priceDiff: '' }); setNewItem({ ...newItem, options: newOpts }); }}
+                          style={{ marginLeft: '6px', marginTop: '2px', fontSize: '12px', fontWeight: 'bold', color: 'var(--brand-primary)', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                        >
+                          <MdAdd size={15} /> Add Choice
+                        </button>
+                      </div>
+                    ))}
+
+                    {!hasOptionGroups && (
+                      <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)', fontStyle: 'italic' }}>No options added. Item will use the base price above.</p>
+                    )}
+                  </div>
+
+                  {/* Image Upload Row */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px 12px', backgroundColor: 'var(--bg-color)', border: '1px dashed var(--border-color)', borderRadius: '12px' }}>
+                    {croppedPreview ? (
+                      <div style={{ position: 'relative' }}>
+                        <img src={croppedPreview} alt="Preview" style={{ width: '64px', height: '64px', objectFit: 'cover', borderRadius: '8px', border: '1px solid var(--border-color)' }} />
+                        <button
+                          type="button"
+                          onClick={() => { setCroppedPreview(null); setNewItem({ ...newItem, imageFile: null }); }}
+                          style={{ position: 'absolute', top: '-6px', right: '-6px', background: '#EF4444', color: 'white', border: 'none', borderRadius: '50%', width: '18px', height: '18px', cursor: 'pointer', fontSize: '11px', fontWeight: 'bold', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <MdClose />
+                        </button>
+                      </div>
+                    ) : (
+                      <div>
+                        <label htmlFor="item-upload" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '8px 12px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}>
+                          <MdCameraAlt size={16} color="var(--brand-primary)" /> Upload Image (1:1)
+                        </label>
+                        <input id="item-upload" type="file" accept="image/*" onChange={onItemFileSelect} style={{ display: 'none' }} />
                       </div>
                     )}
                   </div>
-                </div>
-              </div>
 
-              {/* 🚀 FIXED: Dynamic Variant Builder is now properly placed and the old input is deleted */}
-              <div style={{ flex: '1 1 100%', backgroundColor: 'var(--surface-hover)', padding: '15px', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                  <label style={{ fontSize: '13px', fontWeight: '800', color: 'var(--text-main)' }}>Product Options & Add-ons</label>
-                  <button type="button" onClick={() => setNewItem({...newItem, options: [...(newItem.options || []), { name: '', choices: [{ name: '', priceDiff: '' }] }]})} style={{ padding: '6px 12px', backgroundColor: 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '8px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}><MdAdd size={14} /> Add Option Group</button>
                 </div>
 
-                {(newItem.options || []).map((optGroup, gIndex) => (
-                  <div key={gIndex} style={{ backgroundColor: 'var(--bg-color)', padding: '12px', borderRadius: '10px', border: '1px solid var(--border-color)', marginBottom: '10px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '10px' }}>
-                      <input type="text" placeholder="Group Name (e.g. Size, Color, Extras)" value={optGroup.name} onChange={e => { const newOpts = [...newItem.options]; newOpts[gIndex].name = e.target.value; setNewItem({...newItem, options: newOpts}); }} style={{ flexGrow: 1, padding: '8px 12px', border: '1px solid var(--border-color)', borderRadius: '6px', backgroundColor: 'var(--surface-color)', color: 'var(--text-main)', fontSize: '13px', fontWeight: '800' }} />
-                      <button type="button" onClick={() => { const newOpts = [...newItem.options]; newOpts.splice(gIndex, 1); setNewItem({...newItem, options: newOpts}); }} style={{ color: '#EF4444', background: 'var(--surface-color)', border: '1px solid var(--border-color)', padding: '8px', borderRadius: '6px', cursor: 'pointer' }}><MdDelete size={16} /></button>
-                    </div>
-
-                    {optGroup.choices.map((choice, cIndex) => (
-                      <div key={cIndex} style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '8px', paddingLeft: '10px' }}>
-                        <input type="text" placeholder="Choice (e.g. Large, Red)" value={choice.name} onChange={e => { const newOpts = [...newItem.options]; newOpts[gIndex].choices[cIndex].name = e.target.value; setNewItem({...newItem, options: newOpts}); }} style={{ flex: 2, padding: '8px 10px', border: '1px solid var(--border-color)', borderRadius: '6px', backgroundColor: 'var(--surface-color)', color: 'var(--text-main)', fontSize: '13px' }} />
-                        
-                        <div style={{ display: 'flex', alignItems: 'center', flex: 1, backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '6px', overflow: 'hidden' }}>
-                            <span style={{ padding: '0 8px', color: 'var(--text-muted)', fontSize: '12px', fontWeight: 'bold' }}>₱</span>
-                            <input type="number" placeholder="Exact Price" value={choice.priceDiff} onChange={e => { const newOpts = [...newItem.options]; newOpts[gIndex].choices[cIndex].priceDiff = e.target.value; setNewItem({...newItem, options: newOpts}); }} style={{ width: '100%', padding: '8px 0', border: 'none', background: 'transparent', color: 'var(--text-main)', fontSize: '13px', outline: 'none' }} />
-                          </div>
-                        
-                        <button type="button" onClick={() => { const newOpts = [...newItem.options]; newOpts[gIndex].choices.splice(cIndex, 1); setNewItem({...newItem, options: newOpts}); }} style={{ color: 'var(--text-muted)', background: 'none', border: 'none', cursor: 'pointer', padding: '4px' }}><MdClose size={18} /></button>
-                      </div>
-                    ))}
-                    <button type="button" onClick={() => { const newOpts = [...newItem.options]; newOpts[gIndex].choices.push({ name: '', priceDiff: '' }); setNewItem({...newItem, options: newOpts}); }} style={{ marginLeft: '10px', marginTop: '4px', fontSize: '12px', fontWeight: 'bold', color: 'var(--brand-primary)', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}><MdAdd size={16} /> Add Choice</button>
-                  </div>
-                ))}
-                
-                {(!newItem.options || newItem.options.length === 0) && (
-                  <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)', fontStyle: 'italic' }}>No options added. Item will be sold as a single product.</p>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '10px', padding: '15px', backgroundColor: 'var(--bg-color)', border: '1px dashed var(--border-color)', borderRadius: '12px', flexWrap: 'wrap', gap: '15px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                  {croppedPreview ? (
-                    <div style={{ position: 'relative' }}>
-                      <img src={croppedPreview} alt="Preview" style={{ width: '90px', height: '90px', objectFit: 'cover', borderRadius: '8px', border: '1px solid var(--border-color)' }} />
-                      <button type="button" onClick={() => { setCroppedPreview(null); setNewItem({...newItem, imageFile: null}) }} style={{ position: 'absolute', top: '-8px', right: '-8px', background: '#EF4444', color: 'white', border: 'none', borderRadius: '50%', width: '20px', height: '20px', cursor: 'pointer', fontSize: '12px', fontWeight: 'bold', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><MdClose /></button>
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                      <div><label htmlFor="item-upload" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '8px 12px', backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', borderRadius: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}><MdCameraAlt size={16} color="var(--brand-primary)" /> Upload Image (1:1)</label><input id="item-upload" type="file" accept="image/*" onChange={onItemFileSelect} style={{ display: 'none' }} /></div>
-                    </div>
-                  )}
+                {/* Pinned Footer */}
+                <div style={{ padding: '12px 22px', borderTop: '1px solid var(--border-color)', backgroundColor: 'var(--surface-color)', display: 'flex', justifyContent: 'flex-end', gap: '10px', flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    onClick={closeItemModal}
+                    style={{ padding: '10px 18px', backgroundColor: 'var(--surface-hover)', color: 'var(--text-main)', border: 'none', borderRadius: '10px', fontWeight: 'bold', fontSize: '13.5px', cursor: 'pointer' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isUploading}
+                    style={{ padding: '10px 22px', backgroundColor: editingItemId ? '#F59E0B' : 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '10px', fontWeight: 'bold', fontSize: '13.5px', cursor: isUploading ? 'not-allowed' : 'pointer' }}
+                  >
+                    {isUploading ? 'Saving...' : (editingItemId ? 'Update Item' : 'Save New Item')}
+                  </button>
                 </div>
-                <button type="submit" disabled={isUploading} style={{ padding: '10px 24px', backgroundColor: editingItemId ? '#F59E0B' : 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '10px', fontWeight: 'bold', cursor: isUploading ? 'not-allowed' : 'pointer' }}>{isUploading ? 'Saving...' : (editingItemId ? 'Update Item' : 'Save New Item')}</button>
-              </div>
-            </form>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {isDeleteStoreModalOpen && activeStore && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 1000, backgroundColor: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '20px' }}>
@@ -1645,9 +2401,31 @@ export default function DashboardPage() {
         </div>
       )}
 
+      {showPermissionModal && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(4px)', zIndex: 999999, display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
+          <div style={{ backgroundColor: 'var(--surface-color, #FFFFFF)', padding: '24px', borderRadius: '24px', width: '90%', maxWidth: '340px', boxShadow: '0 20px 40px rgba(0,0,0,0.15)', textAlign: 'center' }}>
+            <div style={{ width: '56px', height: '56px', backgroundColor: 'rgba(239, 68, 68, 0.1)', borderRadius: '50%', display: 'flex', justifyContent: 'center', alignItems: 'center', margin: '0 auto 16px auto' }}>
+              <MdLocationOn size={32} color="var(--danger, #EF4444)" />
+            </div>
+            <h3 style={{ margin: '0 0 12px 0', fontSize: '18px', fontWeight: '800', color: 'var(--text-primary, #0F172A)' }}>Location Access Disabled</h3>
+            <p style={{ margin: '0 0 24px 0', fontSize: '14px', color: 'var(--text-secondary, #64748B)', lineHeight: '1.5', fontWeight: '500' }}>
+              To pin your store's current coordinates, LocalLook needs access to your location. <br/><br/>
+              Please enable location services in your device or browser settings, and try again.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowPermissionModal(false)}
+              style={{ width: '100%', padding: '14px', backgroundColor: 'var(--brand-primary)', color: '#FFFFFF', border: 'none', borderRadius: '12px', fontWeight: '800', fontSize: '15px', cursor: 'pointer', boxShadow: '0 4px 12px rgba(24, 119, 242, 0.2)' }}
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* --- HEADER BAR --- */}
       <div style={{ height: '70px', flexShrink: 0, boxSizing: 'border-box', zIndex: 40, backgroundColor: 'var(--surface-color)', padding: '0 20px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--border-color)', boxShadow: '0 2px 10px rgba(0,0,0,0.02)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '15px', overflow: 'hidden', flexGrow: 1, marginRight: '20px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '15px', overflow: 'hidden', flexGrow: 1 }}>
           <h2 className="desktop-ui" style={{ margin: 0, fontSize: '18px', fontWeight: '900', color: 'var(--text-main)', paddingRight: '15px', borderRight: '1px solid var(--border-color)', flexShrink: 0 }}>Merchant's Hub</h2>
           <div style={{ position: 'relative', display: 'flex', alignItems: 'center', overflow: 'hidden', flexGrow: 1 }}>
             {showStoreLeft && <button onClick={() => storeScrollRef.current.scrollBy({ left: -200, behavior: 'smooth' })} style={{ position: 'absolute', left: 0, zIndex: 5, background: 'linear-gradient(to right, var(--surface-color) 70%, transparent)', border: 'none', height: '100%', padding: '0 10px 0 0', cursor: 'pointer', display: 'flex', alignItems: 'center' }}><MdChevronLeft size={24} color="var(--text-main)" /></button>}
@@ -1658,10 +2436,9 @@ export default function DashboardPage() {
             {showStoreRight && <button onClick={() => storeScrollRef.current.scrollBy({ left: 200, behavior: 'smooth' })} style={{ position: 'absolute', right: 0, zIndex: 5, background: 'linear-gradient(to left, var(--surface-color) 70%, transparent)', border: 'none', height: '100%', padding: '0 0 0 10px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}><MdChevronRight size={24} color="var(--text-main)" /></button>}
           </div>
         </div>
-        <button onClick={handleLogout} style={{ background: 'none', border: 'none', color: '#EF4444', fontWeight: '700', cursor: 'pointer', fontSize: '14px', flexShrink: 0 }}>Sign Out</button>
       </div>
 
-      <div ref={scrollContainerRef} className="dashboard-wrapper" onScroll={handleScroll} style={{ flexGrow: 1, paddingBottom: '90px', position: 'relative', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+      <div ref={scrollContainerRef} className="dashboard-wrapper custom-scrollbar" onScroll={handleScroll} style={{ flexGrow: 1, paddingBottom: '90px', position: 'relative', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
         
         <MerchantOnboarding activeStoreId={activeStore?.id} onAction={handleOnboardingAction} />
         
@@ -1695,7 +2472,7 @@ export default function DashboardPage() {
                 {!activeStore.cover_image_url && (
                   <MdStore size={84} color="rgba(255,255,255,0.4)" style={{ marginBottom: '36px' }} />
                 )}
-                <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(to top, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.2) 50%, rgba(0,0,0,0) 100%)', pointerEvents: 'none' }} />
+                <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(to top, rgba(15,23,42,0.85) 0%, rgba(15,23,42,0.2) 30%, transparent 100%)', pointerEvents: 'none' }} />
                 
                 <div style={{ position: 'absolute', top: '20px', right: '20px', zIndex: 20 }}>
                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '8px 16px', backgroundColor: 'rgba(255,255,255,0.9)', backdropFilter: 'blur(4px)', color: '#0F172A', borderRadius: '10px', fontSize: '12px', fontWeight: 'bold', cursor: isUploadingCover ? 'not-allowed' : 'pointer', border: 'none', boxShadow: '0 4px 10px rgba(0,0,0,0.1)' }}>
@@ -1817,7 +2594,6 @@ export default function DashboardPage() {
             {activeTab === 'menu' && (
               <div>
                 
-                {/* 🚀 FIXED: STICKY MENU CATEGORY TABS MOVED TO TOP */}
                 {categoryOrder.length > 0 && (
                   <div className="sticky-category-tabs" style={{ position: 'sticky', zIndex: 35, backgroundColor: 'var(--bg-color)', padding: '15px 0', margin: '0 0 15px 0' }}>
                     <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd} modifiers={[restrictToHorizontalAxis]}>
@@ -1875,7 +2651,11 @@ export default function DashboardPage() {
                           ))}
                           <div style={{ width: '1px', height: '20px', backgroundColor: 'var(--border-color)', margin: '0 4px' }} />
                           <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}>
-                            <input type="color" value={storeTheme.primaryColor} onChange={(e) => handleSelectColor(e.target.value)} style={{ width: '28px', height: '28px', padding: 0, border: 'none', borderRadius: '50%', cursor: 'pointer', background: 'none' }} />
+                            <input
+                                type="color"
+                                value={storeTheme?.primaryColor?.startsWith('#') ? storeTheme.primaryColor : '#2563EB'}
+                                onChange={(e) => handleSelectColor(e.target.value)}
+                              />
                             Custom
                           </label>
                         </div>
@@ -1906,7 +2686,6 @@ export default function DashboardPage() {
                   <div style={{ backgroundColor: 'var(--surface-color)', borderRadius: '20px', boxShadow: '0 4px 20px rgba(0,0,0,0.02)', border: '1px solid var(--border-color)', overflow: 'hidden' }}>
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
                       {isFetchingItems ? (
-                        /* 🚀 NEW: Skeletal Loading State for Items */
                         <div style={{ padding: '30px', display: 'flex', flexDirection: 'column', gap: '25px' }}>
                           {[1, 2, 3].map(i => (
                             <div key={i} style={{ display: 'flex', gap: '20px', alignItems: 'center', borderBottom: i !== 3 ? '1px solid var(--border-color)' : 'none', paddingBottom: i !== 3 ? '20px' : '0' }}>
@@ -1924,61 +2703,58 @@ export default function DashboardPage() {
                       ) : (
                         categoryOrder.map(category => {
                           if (!groupedItems[category]) return null;
+                          const catItems = groupedItems[category];
                           return (
                             <div key={category} ref={(el) => (sectionRefs.current[category] = el)}>
-                              <div style={{ padding: '12px 30px', backgroundColor: 'var(--bg-color)', borderBottom: '1px solid var(--border-color)', borderTop: '1px solid var(--border-color)' }}><h3 style={{ margin: '0', fontSize: '13px', color: 'var(--text-muted)', fontWeight: '800', textTransform: 'uppercase' }}>{category}</h3></div>
-                              {/* 💻 DESKTOP ITEM ROW */}
-                              <div className="desktop-ui">
-                                {groupedItems[category].map(item => (
-                                  <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '20px 30px', borderBottom: '1px solid var(--border-color)' }}>
-                                    <div style={{ display: 'flex', gap: '20px', alignItems: 'center' }}>
-                                      {/* 🚀 FIXED: 80x80 Square Thumbnails */}
-                                      {item.image_url ? <img src={item.image_url} alt={item.item_name} style={{ width: '80px', height: '80px', objectFit: 'cover', borderRadius: '10px' }} /> : <div style={{ width: '80px', height: '80px', backgroundColor: 'var(--surface-hover)', borderRadius: '10px', display: 'flex', justifyContent: 'center', alignItems: 'center', color: 'var(--icon-color)' }}><MdRestaurantMenu size={24} /></div>}
-                                      <div>
-                                        <h4 style={{ margin: '0 0 4px 0', fontSize: '16px', color: 'var(--text-main)', fontWeight: '800' }}>{item.item_name}</h4>
-                                        {item.description && <p style={{ margin: '0', color: 'var(--text-muted)', fontSize: '13px', fontWeight: '500' }}>{item.description}</p>}
-                                        {/* 🚀 FIXED: Desktop Options Display */}
-                                        {/* 🚀 FIXED: Dashboard Options JSON Display */}
-                                        {renderOptionsSummary(item.options)}
-                                      </div>
-                                    </div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '15px' }}>
-                                      <div style={{ fontSize: '18px', fontWeight: '800', color: 'var(--text-main)' }}>₱{parseFloat(item.price).toFixed(2)}</div>
-                                      <div style={{ display: 'flex', gap: '5px', marginLeft: '10px' }}>
-                                        <button onClick={isMenuLocked ? () => setIsUpgradeModalOpen(true) : () => startEditItem(item)} style={{ background: 'var(--surface-hover)', color: 'var(--brand-primary)', border: 'none', padding: '8px', borderRadius: '8px', cursor: 'pointer' }}>{isMenuLocked ? <MdLock size={16} /> : <MdEdit size={16} />}</button>
-                                        <button onClick={isMenuLocked ? () => setIsUpgradeModalOpen(true) : () => handleDeleteItem(item.id, item.item_name)} style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#EF4444', border: 'none', padding: '8px', borderRadius: '8px', cursor: 'pointer' }}>{isMenuLocked ? <MdLock size={16} /> : <MdDelete size={16} />}</button>
-                                      </div>
-                                    </div>
-                                  </div>
-                                ))}
+                              <div style={{ padding: '12px 30px', backgroundColor: 'var(--bg-color)', borderBottom: '1px solid var(--border-color)', borderTop: '1px solid var(--border-color)' }}>
+                                <h3 style={{ margin: '0', fontSize: '13px', color: 'var(--text-muted)', fontWeight: '800', textTransform: 'uppercase' }}>{category}</h3>
                               </div>
 
-                              {/* 📱 MOBILE ITEM ROW */}
-                              <div className="mobile-ui-block">
-                                {groupedItems[category].map((item, index) => (
-                                  <div key={item.id} style={{ display: 'flex', padding: '16px', borderBottom: index === groupedItems[category].length - 1 ? 'none' : '1px solid var(--border-color)', gap: '12px', alignItems: 'center', justifyContent: 'space-between' }}>
-                                    {item.image_url ? (
-                                      <img src={item.image_url} alt={item.item_name} style={{ width: '70px', height: '70px', objectFit: 'cover', borderRadius: '10px', flexShrink: 0 }} />
-                                    ) : (
-                                      <div style={{ width: '70px', height: '70px', backgroundColor: 'var(--surface-hover)', borderRadius: '10px', display: 'flex', justifyContent: 'center', alignItems: 'center', flexShrink: 0 }}><MdRestaurantMenu size={24} color="var(--icon-color)" /></div>
-                                    )}
-                                    <div style={{ flexGrow: 1, minWidth: 0 }}>
-                                      <h4 style={{ margin: '0 0 4px 0', fontSize: '15px', color: 'var(--text-main)', fontWeight: '800', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.item_name}</h4>
-                                      <div style={{ fontSize: '14px', fontWeight: '900', color: 'var(--text-main)', marginBottom: '4px' }}>₱{parseFloat(item.price).toFixed(2)}</div>
-                                      {item.description && <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)', lineHeight: '1.5', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{item.description}</p>}
-                                      {/* 🚀 FIXED: Mobile Options Display */}
-                                      {item.options && <div style={{ marginTop: '6px', fontSize: '11px', color: storeTheme.primaryColor, fontWeight: '700', backgroundColor: 'var(--surface-hover)', padding: '4px 8px', borderRadius: '6px', display: 'inline-block' }}>{item.options}</div>}
-                                    </div>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', flexShrink: 0 }}>
-                                      <button onClick={isMenuLocked ? () => setIsUpgradeModalOpen(true) : () => startEditItem(item)} style={{ background: 'var(--surface-hover)', color: 'var(--brand-primary)', border: 'none', padding: '8px', borderRadius: '8px', cursor: 'pointer', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>{isMenuLocked ? <MdLock size={14} /> : <MdEdit size={14} />}</button>
-                                      <button onClick={isMenuLocked ? () => setIsUpgradeModalOpen(true) : () => handleDeleteItem(item.id, item.item_name)} style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#EF4444', border: 'none', padding: '8px', borderRadius: '8px', cursor: 'pointer', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>{isMenuLocked ? <MdLock size={14} /> : <MdDelete size={14} />}</button>
-                                    </div>
+                              <DndContext
+                                sensors={sensors}
+                                collisionDetection={closestCenter}
+                                onDragEnd={(e) => handleItemDragEnd(e, catItems)}
+                                modifiers={[restrictToVerticalAxis]}
+                              >
+                                <SortableContext items={catItems.map(i => String(i.id))} strategy={verticalListSortingStrategy}>
+                                  <div>
+                                    {catItems.map(item => (
+                                      <SortableMenuItem key={item.id} item={item}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', padding: '20px 30px', borderBottom: '1px solid var(--border-color)' }}>
+                                          <div style={{ display: 'flex', gap: '16px', alignItems: 'center', flex: 1, minWidth: 0 }}>
+                                            <div style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                                              <MdDragIndicator size={20} />
+                                            </div>
+                                            {item.image_url ? (
+                                              <img src={item.image_url} alt={item.item_name} draggable={false} style={{ width: '80px', height: '80px', objectFit: 'cover', borderRadius: '10px', flexShrink: 0 }} />
+                                            ) : (
+                                              <div style={{ width: '80px', height: '80px', backgroundColor: 'var(--surface-hover)', borderRadius: '10px', display: 'flex', justifyContent: 'center', alignItems: 'center', color: 'var(--icon-color)', flexShrink: 0 }}><MdRestaurantMenu size={24} /></div>
+                                            )}
+                                            <div style={{ flex: 1, minWidth: 0 }}>
+                                              <h4 style={{ margin: '0 0 4px 0', fontSize: '16px', color: 'var(--text-main)', fontWeight: '800', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.item_name}</h4>
+                                              {item.description && (
+                                                <p style={{ margin: '0', color: 'var(--text-muted)', fontSize: '13px', fontWeight: '500', lineHeight: '1.5', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', overflowWrap: 'anywhere' }}>
+                                                  {item.description}
+                                                </p>
+                                              )}
+                                              {renderOptionsSummary(item.options)}
+                                            </div>
+                                          </div>
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: '15px', flexShrink: 0 }}>
+                                            <div style={{ fontSize: '18px', fontWeight: '800', color: 'var(--text-main)' }}>₱{parseFloat(item.price).toFixed(2)}</div>
+                                            <div style={{ display: 'flex', gap: '5px', marginLeft: '10px' }} onPointerDown={(e) => e.stopPropagation()}>
+                                              <button onClick={isMenuLocked ? () => setIsUpgradeModalOpen(true) : () => startEditItem(item)} style={{ background: 'var(--surface-hover)', color: 'var(--brand-primary)', border: 'none', padding: '8px', borderRadius: '8px', cursor: 'pointer' }}>{isMenuLocked ? <MdLock size={16} /> : <MdEdit size={16} />}</button>
+                                              <button onClick={isMenuLocked ? () => setIsUpgradeModalOpen(true) : () => handleDeleteItem(item.id, item.item_name)} style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#EF4444', border: 'none', padding: '8px', borderRadius: '8px', cursor: 'pointer' }}>{isMenuLocked ? <MdLock size={16} /> : <MdDelete size={16} />}</button>
+                                            </div>
+                                          </div>
+                                        </div>
+                                      </SortableMenuItem>
+                                    ))}
                                   </div>
-                                ))}
-                              </div>
-
+                                </SortableContext>
+                              </DndContext>
                             </div>
-                          )
+                          );
                         })
                       )}
                     </div>
@@ -2021,7 +2797,7 @@ export default function DashboardPage() {
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '15px' }}>
                     <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', backgroundColor: 'var(--surface-hover)', border: '1px solid var(--border-color)', borderRadius: '10px', fontSize: '13px', fontWeight: 'bold', color: 'var(--text-main)', cursor: 'pointer' }}>
                       <MdCameraAlt size={18} color="var(--brand-primary)" /> Attach Photo
-                      <input type="file" accept="image/*" onChange={(e) => { if (e.target.files[0]) setBroadcastFile(e.target.files[0]) }} style={{ display: 'none' }} />
+                      <input type="file" accept="image/*" onChange={(e) => { if (e.target.files[0] && validateImageFile(e.target.files[0])) setBroadcastFile(e.target.files[0]); e.target.value = null; }} style={{ display: 'none' }} />
                     </label>
                     
                     <button onClick={handleBroadcastSubmit} disabled={isBroadcasting || !broadcastText.trim()} style={{ padding: '12px 24px', backgroundColor: 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '12px', fontWeight: '800', cursor: isBroadcasting || !broadcastText.trim() ? 'not-allowed' : 'pointer', opacity: isBroadcasting || !broadcastText.trim() ? 0.7 : 1, display: 'flex', alignItems: 'center', gap: '8px', boxShadow: '0 4px 15px rgba(37, 99, 235, 0.2)' }}>
@@ -2030,7 +2806,6 @@ export default function DashboardPage() {
                   </div>
                 </div>
 
-                {/* 🚀 NEW: History List */}
                 <div style={{ marginTop: '30px', borderTop: '1px solid var(--border-color)', paddingTop: '20px' }}>
                   <h4 style={{ margin: '0 0 15px 0', fontSize: '16px', color: 'var(--text-main)', fontWeight: '800' }}>Recent Broadcasts</h4>
                   {loadingPosts ? (

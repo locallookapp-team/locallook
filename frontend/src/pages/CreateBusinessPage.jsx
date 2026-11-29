@@ -5,7 +5,7 @@ import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import { supabase } from '../supabaseClient'; 
 import { CustomMapPin } from '../components/MapMarkers';
-import { MdOutlineNearMe, MdChevronLeft } from "react-icons/md";
+import { MdOutlineNearMe, MdChevronLeft, MdLocationOn, MdExpandMore, MdCheck } from "react-icons/md";
 
 const MAPBOX_TOKEN = import.meta.env.VITE_MAPBOX_TOKEN || '';
 if (MAPBOX_TOKEN) {
@@ -13,6 +13,8 @@ if (MAPBOX_TOKEN) {
 }
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://locallook-api.onrender.com';
+const MAX_STORE_NAME = 50;
+const MAX_STORE_DESC = 250;
 
 const fetchAddressFromCoords = async (lng, lat) => {
   if (!MAPBOX_TOKEN) return '';
@@ -91,6 +93,9 @@ export default function CreateBusinessPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [existingStores, setExistingStores] = useState([]);
   const [zoom, setZoom] = useState(15.5);
+  const [isLocatingMerchant, setIsLocatingMerchant] = useState(false);
+  const [showPermissionModal, setShowPermissionModal] = useState(false);
+  const [openStoreDropdown, setOpenStoreDropdown] = useState(null);
   
   // 🚀 NEW: State to track if the merchant agreed to the Terms of Service
   const [agreedToTos, setAgreedToTos] = useState(false);
@@ -279,22 +284,57 @@ export default function CreateBusinessPage() {
 
   const handleLocateMerchant = () => {
     if (!navigator.geolocation || !map.current) return;
+
+    setIsLocatingMerchant(true);
+
+    const handleSuccess = async (pos) => {
+      const { longitude, latitude } = pos.coords;
+      const lng = longitude.toFixed(6);
+      const lat = latitude.toFixed(6);
+
+      map.current.once('moveend', () => setIsLocatingMerchant(false));
+      map.current.flyTo({
+        center: [parseFloat(lng), parseFloat(lat)],
+        zoom: 18.5,
+        speed: 1.5,
+        essential: true
+      });
+
+      let addressText = newStoreRef.current.addressText;
+      if (newStoreRef.current.showAddress) {
+        addressText = await fetchAddressFromCoords(lng, lat);
+      }
+      setNewStoreData(prev => ({ ...prev, lat, lng, addressText }));
+
+      // Safety reset if map is already centered on those exact coordinates
+      setTimeout(() => setIsLocatingMerchant(false), 1500);
+    };
+
+    const handleError = (err) => {
+      console.warn('High accuracy failed, falling back to basic location...', err.message);
+
+      navigator.geolocation.getCurrentPosition(
+        handleSuccess,
+        (fallbackErr) => {
+          setIsLocatingMerchant(false);
+          if (navigator.permissions) {
+            navigator.permissions.query({ name: 'geolocation' }).then((result) => {
+              if (result.state === 'denied') {
+                setShowPermissionModal(true);
+              }
+            });
+          } else if (fallbackErr.code === 1) {
+            setShowPermissionModal(true);
+          }
+        },
+        { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+      );
+    };
+
     navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { longitude, latitude } = pos.coords;
-        const lng = longitude.toFixed(6);
-        const lat = latitude.toFixed(6);
-        
-        map.current.flyTo({ center: [lng, lat], zoom: 18.5, speed: 1.5 });
-        
-        let addressText = newStoreRef.current.addressText;
-        if (newStoreRef.current.showAddress) {
-          addressText = await fetchAddressFromCoords(lng, lat);
-        }
-        setNewStoreData(prev => ({ ...prev, lat, lng, addressText }));
-      },
-      (err) => alert("Could not access location. Please check your browser permissions."),
-      { enableHighAccuracy: true }
+      handleSuccess,
+      handleError,
+      { enableHighAccuracy: true, timeout: 5000, maximumAge: 0 }
     );
   };
 
@@ -326,6 +366,12 @@ export default function CreateBusinessPage() {
     if (!newStoreData.lat || !newStoreData.lng) {
       return alert("Please drop a pin on the map to mark your location!");
     }
+    if (!newStoreData.store_category) {
+      return alert("Please select a store category.");
+    }
+    if (!newStoreData.industry) {
+      return alert("Please select an industry.");
+    }
     
     setIsLoading(true);
 
@@ -333,18 +379,21 @@ export default function CreateBusinessPage() {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) throw new Error("Authentication required.");
 
+      const cleanStoreData = {
+        ...newStoreData,
+        store_name: newStoreData.store_name.trim().slice(0, MAX_STORE_NAME),
+        description: newStoreData.description.trim().slice(0, MAX_STORE_DESC),
+        user_id: session.user.id,
+        tos_accepted_at: new Date().toISOString()
+      };
+
       const response = await fetch(`${API_BASE_URL}/api/stores`, { 
         method: 'POST', 
         headers: { 
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${session.access_token}` 
         }, 
-        // 🚀 NEW: Pass the exact timestamp of consent to the backend payload
-        body: JSON.stringify({ 
-          ...newStoreData, 
-          user_id: session.user.id,
-          tos_accepted_at: new Date().toISOString()
-        }) 
+        body: JSON.stringify(cleanStoreData) 
       });
 
       if (!response.ok) {
@@ -379,36 +428,62 @@ export default function CreateBusinessPage() {
     }
   };
 
-  const labelStyle = { fontSize: '10px', fontWeight: '700', color: '#64748B', textTransform: 'uppercase' };
-  const inputStyle = { padding: '8px 10px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '13px', fontWeight: '500', outline: 'none', backgroundColor: 'white', width: '100%', boxSizing: 'border-box' };
+  const labelStyle = { fontSize: '11px', fontWeight: '700', color: 'var(--text-muted)', textTransform: 'uppercase' };
+  const inputStyle = { padding: '10px 12px', borderRadius: '10px', border: '1px solid var(--border-color)', fontSize: '13.5px', fontWeight: '500', outline: 'none', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', width: '100%', boxSizing: 'border-box' };
 
   if (isVerifying) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', backgroundColor: '#F8FAFC', color: '#64748B', fontWeight: 'bold' }}>
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', backgroundColor: 'var(--bg-color)', color: 'var(--text-muted)', fontWeight: 'bold' }}>
         Verifying security clearance...
       </div>
     );
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100%', backgroundColor: '#F8FAFC', padding: '24px', boxSizing: 'border-box' }}>
+    <div
+      onClick={() => setOpenStoreDropdown(null)}
+      style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100%', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', padding: '24px', boxSizing: 'border-box' }}
+    >
       
       <style>{`
         .mapboxgl-ctrl-bottom-left, .mapboxgl-ctrl-bottom-right, .mapboxgl-ctrl-logo, .mapboxgl-ctrl-attrib { 
           display: none !important; 
         }
-        .hide-scroll::-webkit-scrollbar {
-          display: none;
+        .custom-scrollbar {
+          scrollbar-width: thin;
+          scrollbar-color: #2563EB transparent;
         }
-        .hide-scroll {
-          -ms-overflow-style: none;
-          scrollbar-width: none;
-        }
+        .custom-scrollbar::-webkit-scrollbar { height: 6px; width: 6px; display: block; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; border-radius: 999px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #2563EB; border-radius: 999px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #1D4ED8; }
       `}</style>
+
+      {showPermissionModal && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.7)', backdropFilter: 'blur(4px)', zIndex: 999999, display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
+          <div style={{ backgroundColor: 'var(--surface-color)', border: '1px solid var(--border-color)', padding: '24px', borderRadius: '24px', width: '90%', maxWidth: '340px', boxShadow: '0 20px 40px rgba(0,0,0,0.4)', textAlign: 'center' }}>
+            <div style={{ width: '56px', height: '56px', backgroundColor: 'rgba(239, 68, 68, 0.15)', borderRadius: '50%', display: 'flex', justifyContent: 'center', alignItems: 'center', margin: '0 auto 16px auto' }}>
+              <MdLocationOn size={32} color="#EF4444" />
+            </div>
+            <h3 style={{ margin: '0 0 12px 0', fontSize: '18px', fontWeight: '800', color: 'var(--text-main)' }}>Location Access Disabled</h3>
+            <p style={{ margin: '0 0 24px 0', fontSize: '14px', color: 'var(--text-muted)', lineHeight: '1.5', fontWeight: '500' }}>
+              To pin your store's current coordinates, LocalLook needs access to your location. <br/><br/>
+              Please enable location services in your device or browser settings, and try again.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowPermissionModal(false)}
+              style={{ width: '100%', padding: '14px', backgroundColor: 'var(--brand-primary)', color: '#FFFFFF', border: 'none', borderRadius: '12px', fontWeight: '800', fontSize: '15px', cursor: 'pointer', boxShadow: '0 4px 12px rgba(37, 99, 235, 0.25)' }}
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Back Button */}
       <div style={{ width: '100%', maxWidth: '940px', margin: '0 auto 12px auto' }}>
-         <button onClick={() => navigate('/dashboard')} style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', color: '#64748B', fontWeight: 'bold', fontSize: '13px' }}>
+         <button onClick={() => navigate('/dashboard')} style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', color: 'var(--text-muted)', fontWeight: 'bold', fontSize: '13px' }}>
             <MdChevronLeft size={18} /> Back to Dashboard
          </button>
       </div>
@@ -416,76 +491,257 @@ export default function CreateBusinessPage() {
       <div style={{ width: '100%', maxWidth: '940px', margin: '0 auto', display: 'flex', gap: '24px', flexWrap: 'wrap', height: 'calc(100% - 32px)' }}>
         
         {/* LEFT PANEL (FORM CARD) */}
-        <div className="hide-scroll" style={{ flex: '1 1 360px', backgroundColor: 'white', padding: '24px', borderRadius: '16px', boxShadow: '0 8px 24px rgba(0,0,0,0.02)', border: '1px solid #E2E8F0', overflowY: 'auto', height: '100%', boxSizing: 'border-box' }}>
-          <h2 style={{ marginTop: 0, color: '#0F172A', fontSize: '20px', fontWeight: '900' }}>Register New Location</h2>
-          <p style={{ margin: '0 0 16px 0', color: '#64748B', fontSize: '12px', lineHeight: '1.5' }}>Fill out the details and drop a pin on the map to claim your spot.</p>
+        <div
+          className="custom-scrollbar"
+          onClick={(e) => e.stopPropagation()}
+          style={{ flex: '1 1 360px', backgroundColor: 'var(--surface-color)', padding: '24px', borderRadius: '16px', boxShadow: '0 8px 24px rgba(0,0,0,0.2)', border: '1px solid var(--border-color)', overflowY: 'auto', height: '100%', boxSizing: 'border-box' }}
+        >
+          <h2 style={{ marginTop: 0, color: 'var(--text-main)', fontSize: '20px', fontWeight: '900' }}>Register New Location</h2>
+          <p style={{ margin: '0 0 16px 0', color: 'var(--text-muted)', fontSize: '12px', lineHeight: '1.5' }}>Fill out the details and drop a pin on the map to claim your spot.</p>
           
-          <form onSubmit={handleCreateStore} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <form onSubmit={handleCreateStore} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
             <div>
-              <label style={labelStyle}>Store Name</label>
-              <input type="text" placeholder="Store Name" required value={newStoreData.store_name} onChange={e => setNewStoreData({...newStoreData, store_name: e.target.value})} style={inputStyle} />
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
+                <label style={{ fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Store Name</label>
+                <span style={{ fontSize: '11px', fontWeight: '700', fontVariantNumeric: 'tabular-nums', color: newStoreData.store_name.length >= MAX_STORE_NAME ? '#EF4444' : 'var(--text-muted)' }}>
+                  {newStoreData.store_name.length} / {MAX_STORE_NAME}
+                </span>
+              </div>
+              <input
+                type="text"
+                placeholder="Store Name"
+                required
+                maxLength={MAX_STORE_NAME}
+                value={newStoreData.store_name}
+                onChange={(e) => setNewStoreData({ ...newStoreData, store_name: e.target.value.slice(0, MAX_STORE_NAME) })}
+                style={{ padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', width: '100%', boxSizing: 'border-box', fontSize: '14px', outline: 'none' }}
+              />
             </div>
             
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <div style={{ flex: 1 }}>
-                <label style={labelStyle}>Category</label>
-                <select required value={newStoreData.store_category} onChange={handleCategoryChange} style={inputStyle}>
-                   <option value="" disabled>Select...</option>
-                   {Object.keys(BUSINESS_TAXONOMY).map(cat => <option key={cat} value={cat}>{cat}</option>)}
-                </select>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <div style={{ flex: '1 1 150px', position: 'relative' }}>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '5px' }}>Category</label>
+                <button
+                  type="button"
+                  onClick={() => setOpenStoreDropdown(openStoreDropdown === 'category' ? null : 'category')}
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    border: openStoreDropdown === 'category' ? '1.5px solid var(--brand-primary)' : '1px solid var(--border-color)',
+                    backgroundColor: 'var(--bg-color)',
+                    color: newStoreData.store_category ? 'var(--text-main)' : 'var(--text-muted)',
+                    borderRadius: '10px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '8px',
+                    cursor: 'pointer',
+                    fontSize: '13.5px',
+                    fontWeight: '600',
+                    textAlign: 'left',
+                    transition: 'border-color 0.15s'
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {newStoreData.store_category || 'Select Category'}
+                  </span>
+                  <MdExpandMore
+                    size={20}
+                    color="var(--text-muted)"
+                    style={{ flexShrink: 0, transform: openStoreDropdown === 'category' ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 0.2s' }}
+                  />
+                </button>
+
+                {openStoreDropdown === 'category' && (
+                  <div
+                    className="custom-scrollbar"
+                    style={{
+                      position: 'absolute',
+                      top: 'calc(100% + 6px)',
+                      left: 0,
+                      right: 0,
+                      backgroundColor: 'var(--surface-color)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: '12px',
+                      boxShadow: '0 12px 28px rgba(0,0,0,0.35)',
+                      zIndex: 120,
+                      maxHeight: '210px',
+                      overflowY: 'auto',
+                      padding: '6px'
+                    }}
+                  >
+                    {Object.keys(BUSINESS_TAXONOMY).map(cat => {
+                      const isSelected = newStoreData.store_category === cat;
+                      return (
+                        <div
+                          key={cat}
+                          onClick={() => {
+                            setNewStoreData({ ...newStoreData, store_category: cat, industry: '' });
+                            setOpenStoreDropdown('industry');
+                          }}
+                          onMouseEnter={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'var(--surface-hover)'; }}
+                          onMouseLeave={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'transparent'; }}
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: '8px',
+                            cursor: 'pointer',
+                            fontSize: '13px',
+                            fontWeight: isSelected ? '800' : '600',
+                            color: isSelected ? '#2563EB' : 'var(--text-main)',
+                            backgroundColor: isSelected ? 'rgba(37, 99, 235, 0.15)' : 'transparent',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            transition: 'background-color 0.15s'
+                          }}
+                        >
+                          <span>{cat}</span>
+                          {isSelected && <MdCheck size={16} color="#2563EB" />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-              <div style={{ flex: 1 }}>
-                <label style={labelStyle}>Industry</label>
-                <select required disabled={!newStoreData.store_category} value={newStoreData.industry} onChange={e => setNewStoreData({...newStoreData, industry: e.target.value})} style={inputStyle}>
-                   <option value="" disabled>Select...</option>
-                   {newStoreData.store_category && BUSINESS_TAXONOMY[newStoreData.store_category].map(ind => <option key={ind} value={ind}>{ind}</option>)}
-                </select>
+
+              <div style={{ flex: '1 1 150px', position: 'relative' }}>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '5px' }}>Industry</label>
+                <button
+                  type="button"
+                  disabled={!newStoreData.store_category}
+                  onClick={() => setOpenStoreDropdown(openStoreDropdown === 'industry' ? null : 'industry')}
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    border: openStoreDropdown === 'industry' ? '1.5px solid var(--brand-primary)' : '1px solid var(--border-color)',
+                    backgroundColor: 'var(--bg-color)',
+                    color: newStoreData.industry ? 'var(--text-main)' : 'var(--text-muted)',
+                    borderRadius: '10px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '8px',
+                    cursor: newStoreData.store_category ? 'pointer' : 'not-allowed',
+                    opacity: newStoreData.store_category ? 1 : 0.6,
+                    fontSize: '13.5px',
+                    fontWeight: '600',
+                    textAlign: 'left',
+                    transition: 'border-color 0.15s'
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {newStoreData.industry || 'Select Industry'}
+                  </span>
+                  <MdExpandMore
+                    size={20}
+                    color="var(--text-muted)"
+                    style={{ flexShrink: 0, transform: openStoreDropdown === 'industry' ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 0.2s' }}
+                  />
+                </button>
+
+                {openStoreDropdown === 'industry' && newStoreData.store_category && (
+                  <div
+                    className="custom-scrollbar"
+                    style={{
+                      position: 'absolute',
+                      top: 'calc(100% + 6px)',
+                      left: 0,
+                      right: 0,
+                      backgroundColor: 'var(--surface-color)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: '12px',
+                      boxShadow: '0 12px 28px rgba(0,0,0,0.35)',
+                      zIndex: 120,
+                      maxHeight: '210px',
+                      overflowY: 'auto',
+                      padding: '6px'
+                    }}
+                  >
+                    {(BUSINESS_TAXONOMY[newStoreData.store_category] || []).map(ind => {
+                      const isSelected = newStoreData.industry === ind;
+                      return (
+                        <div
+                          key={ind}
+                          onClick={() => {
+                            setNewStoreData({ ...newStoreData, industry: ind });
+                            setOpenStoreDropdown(null);
+                          }}
+                          onMouseEnter={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'var(--surface-hover)'; }}
+                          onMouseLeave={(e) => { if (!isSelected) e.currentTarget.style.backgroundColor = 'transparent'; }}
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: '8px',
+                            cursor: 'pointer',
+                            fontSize: '13px',
+                            fontWeight: isSelected ? '800' : '600',
+                            color: isSelected ? '#2563EB' : 'var(--text-main)',
+                            backgroundColor: isSelected ? 'rgba(37, 99, 235, 0.15)' : 'transparent',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            transition: 'background-color 0.15s'
+                          }}
+                        >
+                          <span>{ind}</span>
+                          {isSelected && <MdCheck size={16} color="#2563EB" />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
 
             <div>
-              <label style={labelStyle}>Store Description (Optional)</label>
-              <textarea placeholder="Brief summary of your business..." value={newStoreData.description} onChange={(e) => setNewStoreData({...newStoreData, description: e.target.value})} style={{ ...inputStyle, minHeight: '60px', fontFamily: 'inherit' }} />
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
+                <label style={{ fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)' }}>Store Description</label>
+                <span style={{ fontSize: '11px', fontWeight: '700', fontVariantNumeric: 'tabular-nums', color: newStoreData.description.length >= MAX_STORE_DESC ? '#EF4444' : newStoreData.description.length >= 220 ? '#F59E0B' : 'var(--text-muted)' }}>
+                  {newStoreData.description.length} / {MAX_STORE_DESC}
+                </span>
+              </div>
+              <textarea
+                placeholder="Store Description (Optional)"
+                maxLength={MAX_STORE_DESC}
+                value={newStoreData.description}
+                onChange={(e) => setNewStoreData({ ...newStoreData, description: e.target.value.slice(0, MAX_STORE_DESC) })}
+                style={{ padding: '12px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '10px', width: '100%', boxSizing: 'border-box', minHeight: '84px', fontFamily: 'inherit', fontSize: '14px', lineHeight: '1.5', resize: 'vertical', outline: 'none' }}
+              />
             </div>
             
-            <div style={{ padding: '12px', backgroundColor: '#F8FAFC', borderRadius: '10px', border: '1px solid #E2E8F0' }}>
-              <h4 style={{ margin: '0 0 8px 0', fontSize: '13px', color: '#374151' }}>Profile Contact Buttons</h4>
+            <div style={{ padding: '14px', backgroundColor: 'var(--surface-hover)', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
+              <h4 style={{ margin: '0 0 10px 0', fontSize: '13.5px', color: 'var(--text-main)' }}>Contact Details</h4>
               
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', marginBottom: newStoreData.showPhone ? '8px' : '4px', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showPhone} onChange={(e) => setNewStoreData({...newStoreData, showPhone: e.target.checked})} /> Show Phone Number</label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-main)', cursor: 'pointer', marginBottom: newStoreData.showPhone ? '10px' : '5px', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showPhone} onChange={(e) => setNewStoreData({...newStoreData, showPhone: e.target.checked})} /> Show Phone Number</label>
               {newStoreData.showPhone && (
                 <div style={{ marginBottom: '12px' }}>
-                  <label style={labelStyle}>Phone Number</label>
-                  <input type="tel" pattern="[0-9]*" placeholder="e.g. 09123456789" value={newStoreData.phone} onChange={e => setNewStoreData({...newStoreData, phone: e.target.value.replace(/\D/g, '')})} style={inputStyle} />
+                  <input type="tel" pattern="[0-9]*" placeholder="e.g. 09123456789" value={newStoreData.phone} onChange={e => setNewStoreData({...newStoreData, phone: e.target.value.replace(/\D/g, '')})} style={{ padding: '10px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '8px', width: '100%', boxSizing: 'border-box', fontSize: '13px' }} />
                 </div>
               )}
               
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', marginBottom: newStoreData.showEmail ? '8px' : '4px', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showEmail} onChange={(e) => setNewStoreData({...newStoreData, showEmail: e.target.checked})} /> Show Email Address</label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-main)', cursor: 'pointer', marginBottom: newStoreData.showEmail ? '10px' : '5px', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showEmail} onChange={(e) => setNewStoreData({...newStoreData, showEmail: e.target.checked})} /> Show Email</label>
               {newStoreData.showEmail && (
                 <div style={{ marginBottom: '12px' }}>
-                  <label style={labelStyle}>Business Email</label>
-                  <input type="email" placeholder="store@example.com" value={newStoreData.email} onChange={e => setNewStoreData({...newStoreData, email: e.target.value})} style={inputStyle} />
+                  <input type="email" placeholder="Business Email" value={newStoreData.email} onChange={e => setNewStoreData({...newStoreData, email: e.target.value})} style={{ padding: '10px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '8px', width: '100%', boxSizing: 'border-box', fontSize: '13px' }} />
                 </div>
               )}
 
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', marginBottom: newStoreData.showWebsite ? '8px' : '4px', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showWebsite} onChange={(e) => setNewStoreData({...newStoreData, showWebsite: e.target.checked})} /> Show Website Link</label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-main)', cursor: 'pointer', marginBottom: newStoreData.showWebsite ? '10px' : '5px', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showWebsite} onChange={(e) => setNewStoreData({...newStoreData, showWebsite: e.target.checked})} /> Show Website Link</label>
               {newStoreData.showWebsite && (
                 <div style={{ marginBottom: '12px' }}>
-                  <label style={labelStyle}>Website URL</label>
-                  <input type="url" placeholder="https://yourstore.com" value={newStoreData.website} onChange={e => setNewStoreData({...newStoreData, website: e.target.value})} style={inputStyle} />
+                  <input type="url" placeholder="https://yourstore.com" value={newStoreData.website} onChange={e => setNewStoreData({...newStoreData, website: e.target.value})} style={{ padding: '10px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '8px', width: '100%', boxSizing: 'border-box', fontSize: '13px' }} />
                 </div>
               )}
 
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', marginBottom: newStoreData.showAddress ? '8px' : '0', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showAddress} onChange={async (e) => { const checked = e.target.checked; let text = newStoreData.addressText; if (checked && !text && newStoreData.lng) text = await fetchAddressFromCoords(newStoreData.lng, newStoreData.lat); setNewStoreData({...newStoreData, showAddress: checked, addressText: text}); }} /> Show Exact Street Address</label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-main)', cursor: 'pointer', marginBottom: newStoreData.showAddress ? '10px' : '0', fontWeight: 'bold' }}><input type="checkbox" checked={newStoreData.showAddress} onChange={async (e) => { const checked = e.target.checked; let text = newStoreData.addressText; if (checked && !text && newStoreData.lng) text = await fetchAddressFromCoords(newStoreData.lng, newStoreData.lat); setNewStoreData({...newStoreData, showAddress: checked, addressText: text}); }} /> Show Exact Street Address</label>
               {newStoreData.showAddress && (
                 <div style={{ marginTop: '8px' }}>
-                  <label style={labelStyle}>Store Address</label>
-                  <input type="text" placeholder="Auto-detects when you drop a pin" value={newStoreData.addressText} onChange={(e) => setNewStoreData({...newStoreData, addressText: e.target.value})} style={inputStyle} />
+                  <input type="text" placeholder="Auto-detects when you drop a pin" value={newStoreData.addressText} onChange={(e) => setNewStoreData({...newStoreData, addressText: e.target.value})} style={{ padding: '10px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-color)', color: 'var(--text-main)', borderRadius: '8px', width: '100%', boxSizing: 'border-box', fontSize: '13px' }} />
                 </div>
               )}
             </div>
 
-            {/* 🚀 NEW: Clickwrap Agreement Checkbox */}
-            <div style={{ marginTop: '16px', marginBottom: '8px', display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+            {/* Clickwrap Agreement Checkbox */}
+            <div style={{ marginTop: '6px', marginBottom: '4px', display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
               <input 
                 type="checkbox" 
                 id="tos-agree"
@@ -493,26 +749,24 @@ export default function CreateBusinessPage() {
                 onChange={(e) => setAgreedToTos(e.target.checked)} 
                 style={{ marginTop: '3px', cursor: 'pointer' }}
               />
-              <label htmlFor="tos-agree" style={{ fontSize: '12px', color: '#475569', lineHeight: '1.4' }}>
-                I have read and agree to the LocalLook <a href="/terms" target="_blank" style={{ color: '#2563EB', textDecoration: 'underline' }}>Terms of Service</a> and <a href="/privacy" target="_blank" style={{ color: '#2563EB', textDecoration: 'underline' }}>Privacy Policy</a>.
+              <label htmlFor="tos-agree" style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: '1.4' }}>
+                I have read and agree to the LocalLook <a href="/terms" target="_blank" style={{ color: 'var(--brand-primary)', textDecoration: 'underline' }}>Terms of Service</a> and <a href="/privacy" target="_blank" style={{ color: 'var(--brand-primary)', textDecoration: 'underline' }}>Privacy Policy</a>.
               </label>
             </div>
 
-            {/* 🚀 FIXED: Button locked until agreedToTos is true */}
             <button 
               type="submit" 
               disabled={isLoading || !agreedToTos} 
               style={{ 
-                padding: '12px', 
-                backgroundColor: agreedToTos ? '#2563EB' : '#94A3B8', 
-                color: 'white', 
+                padding: '13px', 
+                backgroundColor: agreedToTos ? 'var(--brand-primary)' : 'var(--border-color)', 
+                color: agreedToTos ? '#FFFFFF' : 'var(--text-muted)', 
                 border: 'none', 
-                borderRadius: '8px', 
+                borderRadius: '10px', 
                 fontWeight: 'bold', 
                 cursor: isLoading || !agreedToTos ? 'not-allowed' : 'pointer', 
-                marginTop: '8px', 
                 transition: 'background-color 0.2s', 
-                fontSize: '13px' 
+                fontSize: '14px' 
               }}
             >
               {isLoading ? 'Creating Store...' : 'Confirm Store Location'}
@@ -523,8 +777,8 @@ export default function CreateBusinessPage() {
         {/* RIGHT PANEL (MAP CARD) */}
         <div style={{ flex: '1 1 400px', display: 'flex', flexDirection: 'column', height: '100%' }}>
           
-          <div style={{ padding: '12px 16px', backgroundColor: 'white', borderRadius: '16px 16px 0 0', border: '1px solid #E2E8F0', borderBottom: 'none' }}>
-            <h3 style={{ margin: '0 0 12px 0', fontSize: '14px', color: '#0F172A', fontWeight: '800' }}>Drop a Pin Location</h3>
+          <div style={{ padding: '12px 16px', backgroundColor: 'var(--surface-color)', borderRadius: '16px 16px 0 0', border: '1px solid var(--border-color)', borderBottom: 'none' }}>
+            <h3 style={{ margin: '0 0 12px 0', fontSize: '14px', color: 'var(--text-main)', fontWeight: '800' }}>Drop a Pin Location</h3>
             
             <div style={{ display: 'flex', gap: '8px' }}>
               <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
@@ -552,16 +806,30 @@ export default function CreateBusinessPage() {
             </div>
           </div>
 
-          <div style={{ flexGrow: 1, position: 'relative', minHeight: '350px', borderRadius: '0 0 16px 16px', overflow: 'hidden', border: '1px solid #E2E8F0' }}>
+          <div style={{ flexGrow: 1, position: 'relative', minHeight: '350px', borderRadius: '0 0 16px 16px', overflow: 'hidden', border: '1px solid var(--border-color)' }}>
             <div ref={mapContainer} style={{ position: 'absolute', inset: 0 }} />
             
             <div style={{ position: 'absolute', bottom: '16px', right: '16px', zIndex: 10 }}>
                <button 
-                 type="button" 
+                 type="button"
+                 title="Locate Me"
+                 disabled={isLocatingMerchant}
                  onClick={handleLocateMerchant} 
-                 style={{ width: '40px', height: '40px', backgroundColor: '#FFFFFF', borderRadius: '50%', display: 'flex', justifyContent: 'center', alignItems: 'center', border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.15)', cursor: 'pointer' }}
+                 style={{
+                   width: '40px',
+                   height: '40px',
+                   backgroundColor: 'var(--surface-color)',
+                   borderRadius: '50%',
+                   display: 'flex',
+                   justifyContent: 'center',
+                   alignItems: 'center',
+                   border: '1px solid var(--border-color)',
+                   boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
+                   cursor: isLocatingMerchant ? 'wait' : 'pointer',
+                   opacity: isLocatingMerchant ? 0.7 : 1
+                 }}
                >
-                 <MdOutlineNearMe size={20} color="#2563EB" style={{ transform: 'translate(-1px, 1px)' }} />
+                 <MdOutlineNearMe size={20} color="var(--brand-primary)" style={{ transform: 'translate(-1px, 1px)' }} />
                </button>
             </div>
           </div>

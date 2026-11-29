@@ -31,6 +31,10 @@ const timeAgo = (dateString) => {
 
 const Avatar = ({ src, name, size, color }) => {
   const [error, setError] = useState(false);
+
+  useEffect(() => {
+    setError(false);
+  }, [src]);
   
   if (!src || error) {
     return (
@@ -438,13 +442,24 @@ export default function ReviewsFeedPage() {
               }
 
               // 🌟 Render Standard Review Card
+              const isOwnReview = session?.user?.id === item.author_id;
+              const liveAvatar = isOwnReview
+                ? (session.user.user_metadata?.custom_avatar_url ||
+                   session.user.user_metadata?.avatar_url ||
+                   session.user.user_metadata?.picture ||
+                   item.reviewer_avatar)
+                : item.reviewer_avatar;
+              const liveName = isOwnReview
+                ? (session.user.user_metadata?.full_name || item.reviewer_name)
+                : item.reviewer_name;
+
               return (
                 <div key={`review-${item.id}`} style={{ backgroundColor: 'var(--surface-color)', borderRadius: '16px', border: '1px solid var(--border-color)', overflow: 'hidden', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }}>
                   
                   <div style={{ padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                     <div style={{ display: 'flex', gap: '12px', alignItems: 'flex-start' }}>
                       <div onClick={() => navigate(`/user/${item.author_id}`)} style={{ cursor: 'pointer', zIndex: 2 }}>
-                        <Avatar src={item.reviewer_avatar} name={item.reviewer_name} size="44px" color={brandColor} />
+                        <Avatar src={liveAvatar} name={liveName} size="44px" color={brandColor} />
                       </div>
                       <div>
                         <div style={{ fontSize: '14.5px', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
@@ -452,7 +467,7 @@ export default function ReviewsFeedPage() {
                             onClick={() => navigate(`/user/${item.author_id}`)} 
                             style={{ fontWeight: '800', cursor: 'pointer' }}
                           >
-                            {item.reviewer_name || 'LocalLook User'}
+                            {liveName || 'LocalLook User'}
                           </span>
                           <span style={{ color: 'var(--text-muted)', fontSize: '13.5px' }}>is at</span>
                           <span 

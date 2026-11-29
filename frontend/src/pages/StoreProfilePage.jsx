@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { supabase } from '../supabaseClient'; 
 import { useShoppingList } from '../context/ShoppingListContext';
 import { CATEGORY_COLORS } from '../components/MapMarkers';
@@ -37,6 +37,10 @@ const timeAgo = (dateString) => {
 
 const Avatar = ({ src, name, size, color }) => {
   const [error, setError] = useState(false);
+
+  useEffect(() => {
+    setError(false);
+  }, [src]);
   
   if (!src || error) {
     return (
@@ -54,6 +58,9 @@ const Avatar = ({ src, name, size, color }) => {
 export default function StoreProfilePage() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [highlightedItemId, setHighlightedItemId] = useState(null);
+  
 
   const { addToList } = useShoppingList();
   
@@ -441,7 +448,45 @@ export default function StoreProfilePage() {
   const theme = store?.theme_settings || {};
   const brandColor = theme.primaryColor || '#2563EB';
 
-  // 🚀 Helper to safely parse and display JSON variants on the storefront cards
+  const savedItemOrder = Array.isArray(theme.itemOrder) ? theme.itemOrder.map(String) : [];
+
+  const filteredItems = items
+    .filter(item =>
+      item.item_name?.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      item.description?.toLowerCase().includes(searchQuery.toLowerCase())
+    )
+    .sort((a, b) => {
+      const idxA = savedItemOrder.indexOf(String(a.id));
+      const idxB = savedItemOrder.indexOf(String(b.id));
+      if (idxA === -1 && idxB === -1) return 0;
+      if (idxA === -1) return 1;
+      if (idxB === -1) return -1;
+      return idxA - idxB;
+    });
+  
+
+  // ⬇️ PASTE getItemDisplayPrice AND renderOptionsSummary HERE (replacing old renderOptionsSummary) ⬇️
+  const getItemDisplayPrice = (item) => {
+    const basePrice = parseFloat(item.price) || 0;
+    try {
+      const opts = typeof item.options === 'string' ? JSON.parse(item.options) : item.options;
+      if (Array.isArray(opts)) {
+        const variantPrices = opts.flatMap(group =>
+          (group.choices || [])
+            .map(choice => parseFloat(choice.priceDiff))
+            .filter(val => !Number.isNaN(val) && val > 0)
+        );
+        if (variantPrices.length > 0) {
+          const minPrice = Math.min(...variantPrices);
+          return `from ₱${minPrice.toFixed(2)}`;
+        }
+      }
+    } catch (e) {
+      // Fallback to base price
+    }
+    return `₱${basePrice.toFixed(2)}`;
+  };
+
   const renderOptionsSummary = (optionsString) => {
     if (!optionsString) return null;
     try {
@@ -450,23 +495,44 @@ export default function StoreProfilePage() {
       return (
         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '8px' }}>
           {opts.map((opt, i) => (
-            <span key={i} style={{ fontSize: '11px', color: brandColor, fontWeight: '700', backgroundColor: 'var(--surface-hover)', padding: '4px 8px', borderRadius: '6px', border: `1px solid ${brandColor}30` }}>
+            <span
+              key={i}
+              style={{
+                fontSize: '11px',
+                color: brandColor,
+                fontWeight: '700',
+                backgroundColor: 'var(--surface-hover)',
+                padding: '3px 8px',
+                borderRadius: '6px',
+                border: `1px solid ${brandColor}30`
+              }}
+            >
               {opt.name}: {opt.choices?.length || 0} Options
             </span>
           ))}
         </div>
       );
     } catch (e) {
-      // Fallback for older items that just used plain text
-      return <div style={{ marginTop: '8px', fontSize: '11px', color: brandColor, fontWeight: '700', backgroundColor: 'var(--surface-hover)', padding: '4px 8px', borderRadius: '6px', display: 'inline-block' }}>{optionsString}</div>;
+      return (
+        <div
+          style={{
+            marginTop: '8px',
+            fontSize: '11px',
+            color: brandColor,
+            fontWeight: '700',
+            backgroundColor: 'var(--surface-hover)',
+            padding: '3px 8px',
+            borderRadius: '6px',
+            display: 'inline-block'
+          }}
+        >
+          {optionsString}
+        </div>
+      );
     }
   };
+  // ⬆️ END OF SPOT 1 ⬆️
 
-  // 🚀 FIXED: Filter items by search query BEFORE grouping
-  const filteredItems = items.filter(item => 
-    item.item_name?.toLowerCase().includes(searchQuery.toLowerCase()) || 
-    item.description?.toLowerCase().includes(searchQuery.toLowerCase())
-  );
 
   const groupedItems = filteredItems.reduce((groups, item) => {
     const category = item.item_category || 'Uncategorized';
@@ -475,10 +541,48 @@ export default function StoreProfilePage() {
     return groups;
   }, {});
 
+  const savedOrder = Array.isArray(theme.categoryOrder) ? theme.categoryOrder : [];
   const uniqueCats = Object.keys(groupedItems);
-  const categoryOrder = theme.categoryOrder || uniqueCats;
-  const activeCategories = categoryOrder.filter(c => uniqueCats.includes(c));
-  uniqueCats.forEach(c => { if (!activeCategories.includes(c)) activeCategories.push(c); });
+
+  const activeCategories = [
+    ...savedOrder.filter(c => uniqueCats.includes(c)),
+    ...uniqueCats.filter(c => !savedOrder.includes(c) && c !== 'Uncategorized'),
+    ...(uniqueCats.includes('Uncategorized') && !savedOrder.includes('Uncategorized') ? ['Uncategorized'] : [])
+  ];
+
+  const scrolledItemRef = useRef(null);
+
+  useEffect(() => {
+    const targetId =
+      location.state?.targetItemId ||
+      new URLSearchParams(location.search).get('item');
+
+    if (!targetId || activeCategories.length === 0 || scrolledItemRef.current === String(targetId)) return;
+
+    const timer = setTimeout(() => {
+      const itemEl = document.querySelector(`[data-item-id="${targetId}"]`);
+      const container = document.querySelector('.scroll-container');
+
+      if (itemEl) {
+        scrolledItemRef.current = String(targetId);
+
+        if (container) {
+          const containerTop = container.getBoundingClientRect().top;
+          const elTop = itemEl.getBoundingClientRect().top;
+          const scrollPos = container.scrollTop + (elTop - containerTop) - 140;
+          container.scrollTo({ top: scrollPos, behavior: 'smooth' });
+        } else {
+          itemEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+
+        setHighlightedItemId(targetId);
+        setTimeout(() => setHighlightedItemId(null), 2500);
+      }
+    }, 180);
+
+    return () => clearTimeout(timer);
+  }, [location.state, location.search, activeCategories.length]);
+  
 
   useEffect(() => {
     if (activeCategories.length > 0 && !activeCategory) setActiveCategory(activeCategories[0]);
@@ -654,10 +758,7 @@ export default function StoreProfilePage() {
                 {!store.cover_image_url && (
                   <MdStore size={84} color="rgba(255,255,255,0.4)" style={{ marginBottom: '36px' }} />
                 )}
-                <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(to top, rgba(15,23,42,0.85) 0%, rgba(15,23,42,0.2) 60%, transparent 100%)' }} />
-                <button onClick={() => navigate(-1)} style={{ position: 'absolute', top: '20px', left: '20px', backgroundColor: 'rgba(255, 255, 255, 0.2)', backdropFilter: 'blur(10px)', border: '1px solid rgba(255,255,255,0.4)', color: 'white', padding: '8px 16px', borderRadius: '24px', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontWeight: '700', fontSize: '13px', zIndex: 10 }}>
-                  <MdArrowBack size={18} /> Back
-                </button>
+                <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(to top, rgba(15,23,42,0.85) 0%, rgba(15,23,42,0.2) 30%, transparent 100%)' }} />
                 
                 <div className="header-text-container" style={{ position: 'absolute', bottom: '0', left: '0', right: '0', display: 'flex', alignItems: 'flex-end', padding: '24px' }}>
                   <div style={{ color: 'white', width: '100%' }}>
@@ -778,7 +879,7 @@ export default function StoreProfilePage() {
         <div style={{ position: 'sticky', top: 0, backgroundColor: 'var(--bg-color)', zIndex: 50, borderTop: '1px solid var(--border-color)', borderBottom: '1px solid var(--border-color)' }}>
           
           {/* 🚀 FIXED: nav-padding on the parent wrapper aligns tabs and search perfectly */}
-          <div className="nav-padding" style={{ maxWidth: '1000px', margin: '0 auto', width: '100%', boxSizing: 'border-box' }}>
+          <div className="nav-padding" style={{ maxWidth: '1000px', margin: '0 auto', width: '100%', boxSizing: 'border-box',   }}>
             
             <div className="custom-scrollbar" style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch', width: '100%', paddingTop: '12px', paddingBottom: '12px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 'max-content' }}>
@@ -824,7 +925,7 @@ export default function StoreProfilePage() {
                     placeholder="Search the menu..." 
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    style={{ border: 'none', background: 'transparent', outline: 'none', width: '100%', fontSize: '14px', marginLeft: '10px', color: 'var(--text-main)', fontWeight: '500' }}
+                    style={{ border: 'none', background: 'transparent', outline: 'none', width: '100%', fontSize: '16px', marginLeft: '10px', color: 'var(--text-main)', fontWeight: '500' }}
                   />
                 </div>
               </div>
@@ -839,64 +940,130 @@ export default function StoreProfilePage() {
       {/* 🚀 ITEMS / MENU SECTION                                   */}
       {/* ========================================================= */}
       <div className="shared-container" style={{ maxWidth: '1000px', margin: '0 auto' }}>
+
+        {/* ⬇️ PASTE THE NEW {items.length > 0 && ( ... )} BLOCK HERE ⬇️ */}
         {items.length > 0 && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '60px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '40px' }}>
+            <style>{`
+              .menu-horizontal-grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 14px;
+              }
+              @media (max-width: 768px) {
+                .menu-horizontal-grid {
+                  grid-template-columns: 1fr;
+                  gap: 12px;
+                }
+              }
+            `}</style>
+
             {activeCategories.map(category => (
-              <div key={category} id={`category-${category}`} style={{ scrollMarginTop: '90px' }}>
-                
-                <h3 style={{ margin: '0 0 20px 0', fontSize: '20px', color: 'var(--text-main)', fontWeight: '900', display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div key={category} id={`category-${category}`}>
+                <h3 style={{ margin: '0 0 16px 0', fontSize: '20px', color: 'var(--text-main)', fontWeight: '900', display: 'flex', alignItems: 'center', gap: '10px' }}>
                   <div style={{ width: '4px', height: '20px', backgroundColor: brandColor, borderRadius: '4px' }} />
                   {category}
                 </h3>
 
-                {/* 💻 DESKTOP GRID LAYOUT */}
-                <div className="desktop-ui">
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(215px, 1fr))', gap: '16px' }}>
-                    {groupedItems[category].map(item => (
-                      <div onClick={() => handleOpenItem(item)} key={item.id} style={{ backgroundColor: 'var(--surface-color)', borderRadius: '14px', overflow: 'hidden', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', transition: 'box-shadow 0.2s, transform 0.2s', cursor: 'pointer' }} onMouseOver={e => { e.currentTarget.style.transform = 'translateY(-2px)'; e.currentTarget.style.boxShadow = '0 10px 25px rgba(0,0,0,0.1)'; }} onMouseOut={e => { e.currentTarget.style.transform = 'none'; e.currentTarget.style.boxShadow = 'none'; }}>
-                        
-                        {item.image_url ? (
-                          <div style={{ aspectRatio: '1 / 1', width: '100%', backgroundImage: `url(${item.image_url})`, backgroundSize: 'cover', backgroundPosition: 'center', backgroundColor: 'var(--surface-hover)', borderBottom: '1px solid var(--border-color)' }} />
-                        ) : (
-                          <div style={{ aspectRatio: '1 / 1', width: '100%', backgroundColor: 'var(--surface-hover)', display: 'flex', justifyContent: 'center', alignItems: 'center', borderBottom: '1px solid var(--border-color)' }}><MdRestaurantMenu size={40} color="var(--icon-color)" /></div>
-                        )}
-                        
-                        <div style={{ padding: '14px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '6px' }}>
-                            <h4 style={{ margin: 0, fontSize: '14.5px', fontWeight: '800', color: 'var(--text-main)', lineHeight: '1.3' }}>{item.item_name}</h4>
-                            <span style={{ fontSize: '14px', fontWeight: '900', color: 'var(--text-main)', whiteSpace: 'nowrap' }}>₱{parseFloat(item.price).toFixed(2)}</span>
+                <div className="menu-horizontal-grid">
+                  {groupedItems[category].map(item => {
+                    const isHighlighted = String(highlightedItemId) === String(item.id);
+                    return (
+                      <div
+                        data-item-id={item.id}
+                        onClick={() => handleOpenItem(item)}
+                        key={item.id}
+                        style={{
+                          backgroundColor: 'var(--surface-color)',
+                          borderRadius: '14px',
+                          padding: '14px',
+                          border: isHighlighted ? `2px solid ${brandColor}` : '1px solid var(--border-color)',
+                          boxShadow: isHighlighted ? `0 0 0 4px ${brandColor}25` : 'none',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '14px',
+                          minWidth: 0,
+                          transition: 'box-shadow 0.2s, transform 0.2s, border-color 0.2s',
+                          cursor: 'pointer'
+                        }}
+                        onMouseOver={e => {
+                          e.currentTarget.style.transform = 'translateY(-2px)';
+                          e.currentTarget.style.boxShadow = '0 8px 20px rgba(0,0,0,0.08)';
+                        }}
+                        onMouseOut={e => {
+                          e.currentTarget.style.transform = 'none';
+                          e.currentTarget.style.boxShadow = isHighlighted ? `0 0 0 4px ${brandColor}25` : 'none';
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <h4
+                            style={{
+                              margin: '0 0 4px 0',
+                              fontSize: '15px',
+                              fontWeight: '800',
+                              color: 'var(--text-main)',
+                              lineHeight: '1.3',
+                              display: '-webkit-box',
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: 'vertical',
+                              overflow: 'hidden',
+                              overflowWrap: 'anywhere'
+                            }}
+                          >
+                            {item.item_name}
+                          </h4>
+
+                          <div style={{ fontSize: '13.5px', fontWeight: '800', color: 'var(--text-main)' }}>
+                            {getItemDisplayPrice(item)}
                           </div>
-                          {item.description && <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)', lineHeight: '1.4', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{item.description}</p>}
+
+                          {item.description && (
+                            <p
+                              style={{
+                                margin: '6px 0 0 0',
+                                fontSize: '12.5px',
+                                color: 'var(--text-muted)',
+                                lineHeight: '1.4',
+                                display: '-webkit-box',
+                                WebkitLineClamp: 2,
+                                WebkitBoxOrient: 'vertical',
+                                overflow: 'hidden',
+                                overflowWrap: 'anywhere'
+                              }}
+                            >
+                              {item.description}
+                            </p>
+                          )}
+
                           {renderOptionsSummary(item.options)}
                         </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
 
-                {/* 📱 MOBILE LIST LAYOUT (UberEats Style) */}
-                <div className="mobile-ui-block" style={{ backgroundColor: 'var(--surface-color)', borderRadius: '16px', border: '1px solid var(--border-color)', overflow: 'hidden' }}>
-                  {groupedItems[category].map((item, index) => (
-                    <div onClick={() => handleOpenItem(item)} key={item.id} style={{ display: 'flex', padding: '16px', borderBottom: index === groupedItems[category].length - 1 ? 'none' : '1px solid var(--border-color)', justifyContent: 'space-between', alignItems: 'center', gap: '16px', cursor: 'pointer' }}>
-                      <div style={{ flex: 1 }}>
-                        <h4 style={{ margin: '0 0 6px 0', fontSize: '15px', fontWeight: '800', color: 'var(--text-main)' }}>{item.item_name}</h4>
-                        <span style={{ fontSize: '14px', fontWeight: '800', color: 'var(--text-main)' }}>₱{parseFloat(item.price).toFixed(2)}</span>
-                        {item.description && <p style={{ margin: '6px 0 0 0', fontSize: '13px', color: 'var(--text-muted)', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', lineHeight: '1.4' }}>{item.description}</p>}
-                        {renderOptionsSummary(item.options)}
+                        {item.image_url && (
+                          <div
+                            style={{
+                              width: '92px',
+                              height: '92px',
+                              borderRadius: '12px',
+                              backgroundImage: `url(${item.image_url})`,
+                              backgroundSize: 'cover',
+                              backgroundPosition: 'center',
+                              flexShrink: 0,
+                              backgroundColor: 'var(--surface-hover)',
+                              border: '1px solid var(--border-color)'
+                            }}
+                          />
+                        )}
                       </div>
-                      {item.image_url ? (
-                        <div style={{ width: '90px', height: '90px', borderRadius: '12px', backgroundImage: `url(${item.image_url})`, backgroundSize: 'cover', backgroundPosition: 'center', flexShrink: 0, backgroundColor: 'var(--surface-hover)', border: '1px solid var(--border-color)' }} />
-                      ) : (
-                        <div style={{ width: '90px', height: '90px', borderRadius: '12px', backgroundColor: 'var(--surface-hover)', flexShrink: 0, border: '1px solid var(--border-color)', display: 'flex', justifyContent: 'center', alignItems: 'center' }}><MdRestaurantMenu size={32} color="var(--icon-color)" /></div>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
-
               </div>
             ))}
           </div>
         )}
+        {/* ⬆️ END OF SPOT 2 ⬆️ */}
+
         {/* 🚀 NEW: Customer Variant Modal (Two-Column Desktop / Stacked Mobile) */}
       {activeItemModal && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 9999, backgroundColor: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '20px' }} onClick={() => setActiveItemModal(null)}>
@@ -907,6 +1074,7 @@ export default function StoreProfilePage() {
             .modal-content-container { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
             .modal-scroll-area { padding: 24px; overflow-y: auto; flex-grow: 1; }
             .modal-wrapper { width: 100%; max-width: 450px; max-height: 90vh; }
+            .nav-padding { padding: 0 20px; } @media (max-width: 768px) { .nav-padding { padding: 0 16px; } }
             
             @media (min-width: 768px) {
               .modal-wrapper { max-width: 850px; max-height: 80vh; }
@@ -950,7 +1118,11 @@ export default function StoreProfilePage() {
                       {(calculateItemTotal() / itemQuantity) !== parseFloat(activeItemModal.price) ? 'Selected Price' : 'Base Price'}
                     </span>
                   </div>
-                  {activeItemModal.description && <p style={{ margin: '0 0 20px 0', fontSize: '14px', color: 'var(--text-muted)', lineHeight: '1.5' }}>{activeItemModal.description}</p>}
+                  {activeItemModal.description && (
+                    <p style={{ margin: '0 0 20px 0', fontSize: '14px', color: 'var(--text-muted)', lineHeight: '1.5', overflowWrap: 'anywhere' }}>
+                      {activeItemModal.description}
+                    </p>
+                  )}
 
                   {(() => {
                     let parsedOptions = [];
@@ -1151,6 +1323,17 @@ export default function StoreProfilePage() {
               const isLikedByMe = session && review.review_likes?.some(like => like.user_id === session.user.id);
               const isAnimating = animatingLikeId === review.id;
 
+              const isOwnReview = session?.user?.id === review.user_id;
+              const liveAvatar = isOwnReview
+                ? (session.user.user_metadata?.custom_avatar_url ||
+                   session.user.user_metadata?.avatar_url ||
+                   session.user.user_metadata?.picture ||
+                   review.reviewer_avatar)
+                : review.reviewer_avatar;
+              const liveName = isOwnReview
+                ? (session.user.user_metadata?.full_name || review.reviewer_name)
+                : review.reviewer_name;
+
               return (
                 <div key={review.id} style={{ paddingBottom: '24px', borderBottom: '1px solid var(--border-color)', position: 'relative' }}>
                   
@@ -1160,10 +1343,10 @@ export default function StoreProfilePage() {
                       style={{ display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer' }}
                     >
                       <div style={{ width: '40px', height: '40px', borderRadius: '50%', overflow: 'hidden' }}>
-                        <Avatar src={review.reviewer_avatar} name={review.reviewer_name} size="40px" color={brandColor} />
+                        <Avatar src={liveAvatar} name={liveName} size="40px" color={brandColor} />
                       </div>
                       <div>
-                        <div style={{ fontSize: '15px', fontWeight: '800', color: 'var(--text-main)' }}>{review.reviewer_name || 'LocalLook User'}</div>
+                        <div style={{ fontSize: '15px', fontWeight: '800', color: 'var(--text-main)' }}>{liveName || 'LocalLook User'}</div>
                         <div style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: '600' }}>{timeAgo(review.created_at)}</div>
                       </div>
                     </div>
