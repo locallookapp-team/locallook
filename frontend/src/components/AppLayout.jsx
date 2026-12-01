@@ -3,10 +3,11 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { supabase } from '../supabaseClient';
 import BottomNav from './BottomNav'; 
 import { useShoppingList } from '../context/ShoppingListContext';
+import locallookLogo from '../assets/locallook-logo.png';
 import { 
   MdExplore, MdStarBorder, MdMap, 
   MdAddBusiness, MdSpaceDashboard, 
-  MdLocationOn, MdLogin, MdPayment,
+  MdLogin, MdPayment,
   MdFormatListBulleted, MdNotifications
 } from "react-icons/md";
 
@@ -265,10 +266,18 @@ export default function AppLayout({ children }) {
         <aside className="desktop-sidebar">
           <div className="sidebar-inner">
             
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingBottom: '30px', width: '100%', boxSizing: 'border-box' }}>
-              <div onClick={() => handleNavigation('/')} style={{ display: 'flex', alignItems: 'center', gap: '10px', overflow: 'hidden', cursor: 'pointer' }}>
-                <div style={{ color: 'var(--brand-primary)', display: 'flex', flexShrink: 0 }}><MdLocationOn size={28} /></div>
-                <h2 style={{ margin: 0, fontSize: '20px', color: 'var(--text-main)', fontWeight: '900', letterSpacing: '-0.5px' }}>LocalLook</h2>
+            <div style={{ display: 'flex', alignItems: 'center', paddingBottom: '26px', width: '100%', boxSizing: 'border-box' }}>
+              <div onClick={() => handleNavigation('/')} style={{ display: 'flex', alignItems: 'center', width: '100%', cursor: 'pointer' }}>
+                <img
+                  src={locallookLogo}
+                  alt="LocalLook"
+                  style={{
+                    width: '90%',
+                    height: 'auto',
+                    objectFit: 'contain',
+                    display: 'block'
+                  }}
+                />
               </div>
             </div>
             

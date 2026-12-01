@@ -101,28 +101,37 @@ export default function ExplorePage() {
     const fetchData = async () => {
       setLoading(true);
       try {
-        const storesRes = await fetch(`${API_BASE_URL}/api/stores`);
-        if (!storesRes.ok) throw new Error("Failed to fetch stores");
+        const [storesRes, reviewsRes, itemsRes] = await Promise.all([
+          fetch(`${API_BASE_URL}/api/stores`),
+          supabase.from('reviews').select('store_id, rating'),
+          supabase.from('items').select('*, stores(store_name, is_open, store_category, logo_url)')
+        ]);
+
+        if (!storesRes.ok) throw new Error('Failed to fetch stores');
         const storesData = await storesRes.json();
+        const reviewsData = reviewsRes.data || [];
+        const itemsData = itemsRes.data || [];
 
-        const { data: reviewsData } = await supabase.from('reviews').select('store_id, rating');
-        const { data: itemsData } = await supabase.from('items').select('*, stores(store_name, is_open, store_category, logo_url)');
-
-        const processedStores = storesData.map(store => {
-          const storeReviews = reviewsData ? reviewsData.filter(r => r.store_id === store.id) : [];
+        const processedStores = (Array.isArray(storesData) ? storesData : []).map(store => {
+          const storeReviews = reviewsData.filter(r => r.store_id === store.id);
           const ratings = storeReviews.map(r => r.rating);
           const avgRating = ratings.length > 0 ? (ratings.reduce((a, b) => a + b, 0) / ratings.length) : 0;
           return { ...store, avgRating, reviewCount: ratings.length };
         });
 
-        setStores(processedStores); setItems(itemsData || []);
-        
+        setStores(processedStores);
+        setItems(itemsData);
+
         // Initial scroll check
         setTimeout(() => {
           ['categories', 'near', 'top', 'new'].forEach(checkScrollVisibility);
         }, 100);
 
-      } catch (error) { console.error("Error fetching explore data:", error); } finally { setLoading(false); }
+      } catch (error) {
+        console.error('Error fetching explore data:', error);
+      } finally {
+        setLoading(false);
+      }
     };
     fetchData();
   }, []);
@@ -738,13 +747,14 @@ export default function ExplorePage() {
                 <button
                   onClick={() => {
                     const target = selectedProduct;
+                    const resolvedSection = (target.item_category || target.category || '').trim() || null;
                     setSelectedProduct(null);
                     navigate(`/store/${target.store_id}?item=${target.id}`, {
                       state: {
-                        targetItemId: target.id,
-                        highlightItemId: target.id,
+                        targetItemId: String(target.id),
+                        highlightItemId: String(target.id),
                         targetTab: 'Offerings',
-                        targetSection: target.item_category || null
+                        targetSection: resolvedSection
                       }
                     });
                   }}

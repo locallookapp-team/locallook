@@ -421,22 +421,31 @@ export default function StoreProfilePage() {
     } catch (err) { alert("Failed to submit report: " + err.message); } finally { setIsSubmittingReport(false); }
   };
 
+  const getScrollableAncestor = (el) => {
+    let current = el?.parentElement;
+    while (current) {
+      const { overflowY } = window.getComputedStyle(current);
+      if ((overflowY === 'auto' || overflowY === 'scroll') && current.scrollHeight > current.clientHeight) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+    return null;
+  };
+
   const scrollToSection = (elementId) => {
     const el = document.getElementById(elementId);
-    const container = document.querySelector('.scroll-container');
-    
-    if (el && container) {
-      // Calculate the exact position of the element relative to the scrolling container
-      const containerTop = container.getBoundingClientRect().top;
-      const elTop = el.getBoundingClientRect().top;
-      
-      // The -120 offsets the sticky navigation bar so it doesn't cover the title
-      const scrollPos = container.scrollTop + (elTop - containerTop) - 120; 
+    if (!el) return;
 
-      container.scrollTo({
-        top: scrollPos,
-        behavior: 'smooth'
-      });
+    const scrollParent = getScrollableAncestor(el);
+    if (scrollParent) {
+      const containerTop = scrollParent.getBoundingClientRect().top;
+      const elTop = el.getBoundingClientRect().top;
+      const scrollPos = scrollParent.scrollTop + (elTop - containerTop) - 120;
+      scrollParent.scrollTo({ top: scrollPos, behavior: 'smooth' });
+    } else {
+      const y = window.scrollY + el.getBoundingClientRect().top - 120;
+      window.scrollTo({ top: y, behavior: 'smooth' });
     }
   };
 
@@ -557,36 +566,74 @@ export default function StoreProfilePage() {
       location.state?.targetItemId ||
       new URLSearchParams(location.search).get('item');
 
-    if (!targetId || activeCategories.length === 0 || scrolledItemRef.current === String(targetId)) return;
+    if (!targetId || items.length === 0 || activeCategories.length === 0) return;
+    if (scrolledItemRef.current === String(targetId)) return;
 
-    const timer = setTimeout(() => {
-      const itemEl = document.querySelector(`[data-item-id="${targetId}"]`);
-      const container = document.querySelector('.scroll-container');
+    const matchedItem = items.find(i => String(i.id) === String(targetId));
+    const targetCategory =
+      location.state?.targetSection ||
+      matchedItem?.item_category ||
+      'Uncategorized';
 
-      if (itemEl) {
-        scrolledItemRef.current = String(targetId);
+    if (activeCategories.includes(targetCategory)) {
+      setActiveCategory(targetCategory);
+    }
 
-        if (container) {
-          const containerTop = container.getBoundingClientRect().top;
-          const elTop = itemEl.getBoundingClientRect().top;
-          const scrollPos = container.scrollTop + (elTop - containerTop) - 140;
-          container.scrollTo({ top: scrollPos, behavior: 'smooth' });
-        } else {
-          itemEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    let cancelled = false;
+    let attempts = 0;
+
+    const tryScrollToItem = () => {
+      if (cancelled) return;
+      const itemEl = document.querySelector(`[data-item-id="${String(targetId)}"]`);
+
+      if (!itemEl) {
+        if (attempts < 10) {
+          attempts += 1;
+          setTimeout(tryScrollToItem, 100);
         }
-
-        setHighlightedItemId(targetId);
-        setTimeout(() => setHighlightedItemId(null), 2500);
+        return;
       }
-    }, 180);
 
-    return () => clearTimeout(timer);
-  }, [location.state, location.search, activeCategories.length]);
-  
+      scrolledItemRef.current = String(targetId);
+
+      const scrollParent = getScrollableAncestor(itemEl);
+      if (scrollParent) {
+        const containerTop = scrollParent.getBoundingClientRect().top;
+        const elTop = itemEl.getBoundingClientRect().top;
+        const scrollPos = scrollParent.scrollTop + (elTop - containerTop) - 140;
+        scrollParent.scrollTo({ top: scrollPos, behavior: 'smooth' });
+      } else {
+        const y = window.scrollY + itemEl.getBoundingClientRect().top - 140;
+        window.scrollTo({ top: y, behavior: 'smooth' });
+      }
+
+      if (activeCategories.includes(targetCategory)) {
+        setActiveCategory(targetCategory);
+      }
+
+      setHighlightedItemId(String(targetId));
+      setTimeout(() => setHighlightedItemId(null), 2500);
+    };
+
+    const rafId = requestAnimationFrame(() => {
+      setTimeout(tryScrollToItem, 80);
+    });
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [location.state, location.search, items, activeCategories.join(',')]);
+
 
   useEffect(() => {
-    if (activeCategories.length > 0 && !activeCategory) setActiveCategory(activeCategories[0]);
-  }, [activeCategories.join(','), activeCategory]); 
+    const hasTargetItem = Boolean(
+      location.state?.targetItemId || new URLSearchParams(location.search).get('item')
+    );
+    if (!hasTargetItem && activeCategories.length > 0 && !activeCategory) {
+      setActiveCategory(activeCategories[0]);
+    }
+  }, [activeCategories.join(','), activeCategory, location.state, location.search]);
 
   const handleScroll = (e) => {
     let currentActive = activeCategories.length > 0 ? activeCategories[0] : '';

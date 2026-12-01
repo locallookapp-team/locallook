@@ -332,13 +332,22 @@ export default function MapPage() {
     'U'
   ).charAt(0).toUpperCase();
 
-  const fetchStoresInBounds = async () => {
-    if (!map.current) return [];
+  const fetchStoresInBounds = async (isInitialLoad = false) => {
+    if (!map.current) {
+      if (isInitialLoad) setIsDataLoaded(true);
+      return [];
+    }
     const b = map.current.getBounds();
+    const minLng = b.getWest();
+    const minLat = b.getSouth();
+    const maxLng = b.getEast();
+    const maxLat = b.getNorth();
+
     try {
-      const res = await fetch(`${API_BASE_URL}/api/stores?minLng=${b.getWest()}&minLat=${b.getSouth()}&maxLng=${b.getEast()}&maxLat=${b.getNorth()}`);
-      if (!res.ok) return [];
-      const data = await res.json();
+      const res = await fetch(
+        `${API_BASE_URL}/api/stores?minLng=${minLng}&minLat=${minLat}&maxLng=${maxLng}&maxLat=${maxLat}`
+      );
+      const data = res.ok ? await res.json() : [];
       const storeList = Array.isArray(data) ? data : [];
 
       if (storeList.length > 0) {
@@ -380,7 +389,11 @@ export default function MapPage() {
 
       globalStoreCache = storeList;
       setStores(globalStoreCache);
-    } catch (err) { console.error(err); }
+    } catch (err) {
+      console.error('Error loading stores:', err);
+    } finally {
+      if (isInitialLoad) setIsDataLoaded(true);
+    }
   };
 
   useEffect(() => {
@@ -399,6 +412,7 @@ export default function MapPage() {
     map.current.on('load', () => setIsMapLoaded(true));
 
     const updateMapState = () => {
+      if (!map.current) return;
       const currentZoom = map.current.getZoom();
       setZoom(currentZoom);
       if (currentZoom < 16 && selectedStoreRef.current) {
@@ -431,8 +445,7 @@ export default function MapPage() {
 
     // 🚀 FIXED: Safe Style Loader with Image Pre-check
     map.current.on('style.load', () => {
-      setIsDataLoaded(true);
-      fetchStoresInBounds().then(() => updateMapState());
+      fetchStoresInBounds(true).then(() => updateMapState());
       
       const savedLoc = actualUserLocationRef.current;
       const initialCoords = savedLoc ? [savedLoc.lng, savedLoc.lat] : [0, 0];
