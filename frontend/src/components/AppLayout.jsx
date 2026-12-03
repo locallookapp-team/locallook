@@ -4,6 +4,7 @@ import { supabase } from '../supabaseClient';
 import BottomNav from './BottomNav'; 
 import { useShoppingList } from '../context/ShoppingListContext';
 import locallookLogo from '../assets/locallook-logo.png';
+import locallookLogoDark from '../assets/locallook-logo-dark.png';
 import { 
   MdExplore, MdStarBorder, MdMap, 
   MdAddBusiness, MdSpaceDashboard, 
@@ -249,6 +250,19 @@ export default function AppLayout({ children }) {
         
         .nav-icon { display: flex; flex-shrink: 0; }
 
+        .logo-dark { display: none; }
+        .logo-light { display: block; }
+
+        [data-theme="dark"] .logo-light,
+        .dark .logo-light {
+          display: none;
+        }
+
+        [data-theme="dark"] .logo-dark,
+        .dark .logo-dark {
+          display: block;
+        }
+
         @keyframes skeletonPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
         
         @media (max-width: 768px) {
@@ -271,12 +285,14 @@ export default function AppLayout({ children }) {
                 <img
                   src={locallookLogo}
                   alt="LocalLook"
-                  style={{
-                    width: '90%',
-                    height: 'auto',
-                    objectFit: 'contain',
-                    display: 'block'
-                  }}
+                  className="logo-light"
+                  style={{ width: '90%', height: 'auto', objectFit: 'contain' }}
+                />
+                <img
+                  src={locallookLogoDark}
+                  alt="LocalLook"
+                  className="logo-dark"
+                  style={{ width: '90%', height: 'auto', objectFit: 'contain' }}
                 />
               </div>
             </div>

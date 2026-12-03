@@ -369,6 +369,7 @@ export default function DashboardPage() {
   const navigate = useNavigate();
   const [user, setUser] = useState(null);
   const [stores, setStores] = useState([]);
+  const [storesError, setStoresError] = useState(null);
   const [allStoresForMap, setAllStoresForMap] = useState([]);
   const [activeStore, setActiveStore] = useState(null);
   const [activeTab, setActiveTab] = useState('menu'); 
@@ -520,14 +521,34 @@ export default function DashboardPage() {
   }, [navigate]);
 
   const fetchStores = async (userId) => {
+    setStoresError(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/merchant/stores/${userId}`);
+      const headers = await getAuthHeaders(false);
+      const res = await fetch(`${API_BASE_URL}/api/merchant/stores/${userId}`, { headers });
       if (res.ok) {
         const data = await res.json();
         setStores(data);
-        if (data.length > 0 && !activeStore) setActiveStore(data[0]); 
+        if (data.length > 0 && !activeStore) setActiveStore(data[0]);
+        return;
       }
-    } catch (err) { console.error("Failed to fetch stores:", err); } finally { setLoading(false); }
+
+      console.warn(`API /api/merchant/stores/${userId} returned ${res.status}, falling back to Supabase...`);
+      const { data: supaStores, error: supaError } = await supabase
+        .from('stores')
+        .select('*')
+        .eq('merchant_id', userId)
+        .order('created_at', { ascending: false });
+
+      if (supaError) throw supaError;
+      const resolvedStores = supaStores || [];
+      setStores(resolvedStores);
+      if (resolvedStores.length > 0 && !activeStore) setActiveStore(resolvedStores[0]);
+    } catch (err) {
+      console.error("Failed to fetch stores:", err);
+      setStoresError(err.message || "Could not load your stores.");
+    } finally {
+      setLoading(false);
+    }
   };
 
   const fetchSubscription = async (storeId) => {
@@ -676,13 +697,6 @@ export default function DashboardPage() {
             phone: storeData.phone || '', email: storeData.email || '', website: storeData.website || '',
             lat: resolvedLat ?? '',
             lng: resolvedLng ?? '',
-            cover_image_url: storeData.cover_image_url || '', logo_url: storeData.logo_url || '', showPhone: !!theme.showPhone, showEmail: !!theme.showEmail, showWebsite: !!theme.showWebsite, showAddress: !!theme.showAddress, 
-            addressText: theme.addressText || '', theme_settings: theme
-          });
-
-          setEditStoreData({ 
-            id: storeData.id, store_name: storeData.store_name, store_category: storeData.store_category, industry: storeData.industry || '', description: storeData.description || '', 
-            phone: storeData.phone || '', email: storeData.email || '', website: storeData.website || '', lat: storeData.lat, lng: storeData.lng,
             cover_image_url: storeData.cover_image_url || '', logo_url: storeData.logo_url || '', showPhone: !!theme.showPhone, showEmail: !!theme.showEmail, showWebsite: !!theme.showWebsite, showAddress: !!theme.showAddress, 
             addressText: theme.addressText || '', theme_settings: theme
           });
@@ -2442,7 +2456,16 @@ export default function DashboardPage() {
         
         <MerchantOnboarding activeStoreId={activeStore?.id} onAction={handleOnboardingAction} />
         
-        {stores.length === 0 && (
+        {storesError && (
+          <div style={{ flexGrow: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center', gap: '12px' }}>
+            <MdWarning size={40} color="#EF4444" />
+            <h2 style={{ margin: 0, color: 'var(--text-main)', fontSize: '20px', fontWeight: '900' }}>Failed to load your stores</h2>
+            <p style={{ margin: 0, color: 'var(--text-muted)', fontSize: '14px' }}>{storesError}</p>
+            <button onClick={() => { setLoading(true); fetchStores(user.id); }} style={{ padding: '12px 24px', backgroundColor: 'var(--brand-primary)', color: 'white', border: 'none', borderRadius: '12px', fontWeight: '800', fontSize: '14px', cursor: 'pointer' }}>Retry</button>
+          </div>
+        )}
+
+        {!storesError && stores.length === 0 && (
            <div style={{ flexGrow: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center' }}>
               <div style={{ width: '80px', height: '80px', backgroundColor: 'var(--surface-hover)', borderRadius: '50%', display: 'flex', justifyContent: 'center', alignItems: 'center', marginBottom: '20px' }}><MdStorefront size={40} color="var(--brand-primary)" /></div>
               <h2 style={{ margin: '0 0 10px 0', color: 'var(--text-main)', fontSize: '24px', fontWeight: '900' }}>Welcome to LocalLook Hub</h2>
