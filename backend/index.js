@@ -694,19 +694,21 @@ app.post('/api/vouchers/redeem', voucherLimiter, verifyUser, async (req, res) =>
     let newEndDate = hasActivePremium ? new Date(currentSub.end_date) : new Date();
     newEndDate.setDate(newEndDate.getDate() + Number(voucher.discount_value));
 
+    let updatedSub;
     if (currentSub) {
-      await client.query(
-        `UPDATE subscriptions SET plan_type = 'premium', status = 'active', end_date = $1 WHERE id = $2`,
+      const updated = await client.query(
+        `UPDATE subscriptions SET plan_type = 'premium', status = 'active', end_date = $1 WHERE id = $2 RETURNING *`,
         [newEndDate.toISOString(), currentSub.id]
       );
+      updatedSub = updated.rows[0];
     } else {
-      await client.query(
-        `INSERT INTO subscriptions (store_id, plan_type, status, end_date) VALUES ($1, 'premium', 'active', $2)`,
+      const inserted = await client.query(
+        `INSERT INTO subscriptions (store_id, plan_type, status, end_date) VALUES ($1, 'premium', 'active', $2) RETURNING *`,
         [store_id, newEndDate.toISOString()]
       );
+      updatedSub = inserted.rows[0];
     }
 
-    // 4. Ignore duplicate constraint if re-claiming an expired subscription's voucher
     await client.query(
       `INSERT INTO voucher_redemptions (store_id, voucher_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
       [store_id, voucher.id]
@@ -723,13 +725,39 @@ app.post('/api/vouchers/redeem', voucherLimiter, verifyUser, async (req, res) =>
     );
 
     await client.query('COMMIT');
-    res.json({ message: `Success! Applied ${voucher.discount_value} free days to your account.` });
+    res.json({
+      message: `Success! Applied ${voucher.discount_value} free days to your account.`,
+      subscription: updatedSub
+    });
 
   } catch (err) {
     await client.query('ROLLBACK');
     res.status(400).json({ error: err.message });
   } finally {
     client.release();
+  }
+});
+
+app.get('/api/stores/:store_id/subscription', verifyUser, async (req, res) => {
+  try {
+    const { store_id } = req.params;
+    if (!(await isStoreOperator(store_id, req.user.id))) {
+      return res.status(403).json({ error: "Unauthorized access to store." });
+    }
+
+    const result = await db.query(
+      `SELECT id, store_id, plan_type, status, end_date
+       FROM subscriptions
+       WHERE store_id = $1 AND status = 'active'
+       ORDER BY end_date DESC NULLS LAST, created_at DESC
+       LIMIT 1`,
+      [store_id]
+    );
+
+    res.json(result.rows[0] || { plan_type: 'free', status: 'active', end_date: null });
+  } catch (err) {
+    console.error("Fetch subscription error:", err);
+    res.status(500).json({ error: "Failed to fetch subscription." });
   }
 });
 
