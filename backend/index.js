@@ -639,7 +639,10 @@ app.post('/api/vouchers/redeem', voucherLimiter, verifyUser, async (req, res) =>
       return res.status(400).json({ error: "Store ID and Voucher Code are required." });
     }
 
-    const authCheck = await client.query('SELECT 1 FROM store_operators WHERE store_id = $1 AND user_id = $2', [store_id, user_id]);
+    const authCheck = await client.query(
+      'SELECT 1 FROM store_operators WHERE store_id = $1 AND user_id = $2',
+      [store_id, user_id]
+    );
     if (authCheck.rows.length === 0) {
       return res.status(403).json({ error: "Unauthorized access to store." });
     }
@@ -648,7 +651,7 @@ app.post('/api/vouchers/redeem', voucherLimiter, verifyUser, async (req, res) =>
 
     const voucherResult = await client.query(
       `SELECT * FROM vouchers WHERE code = $1 FOR UPDATE`,
-      [voucher_code.toUpperCase()]
+      [voucher_code.trim().toUpperCase()]
     );
 
     if (voucherResult.rows.length === 0) throw new Error("Invalid voucher code.");
@@ -665,26 +668,30 @@ app.post('/api/vouchers/redeem', voucherLimiter, verifyUser, async (req, res) =>
       throw new Error("This voucher provides a payment discount. Please apply it during checkout instead of direct redemption.");
     }
 
-    const existingRedemption = await client.query(
-      `SELECT 1 FROM voucher_redemptions WHERE store_id = $1 AND voucher_id = $2`,
-      [store_id, voucher.id]
-    );
-    if (existingRedemption.rows.length > 0) {
-      throw new Error("Your store has already claimed this voucher.");
-    }
-
+    // 1. Check the store's latest subscription FIRST
     const subResult = await client.query(
-      `SELECT id, plan_type, end_date FROM subscriptions WHERE store_id = $1 ORDER BY created_at DESC LIMIT 1`,
-      [store_id]
-    );
+        `SELECT plan_type, end_date FROM subscriptions WHERE store_id = $1 ORDER BY created_at DESC LIMIT 1`,
+        [store_id]
+      );
+      const currentSub = subResult.rows[0];
+      const hasActivePremium = Boolean(
+        currentSub &&
+        currentSub.plan_type === 'premium' &&
+        currentSub.end_date &&
+        new Date(currentSub.end_date) > new Date()
+      );
 
-    let newEndDate = new Date();
-    const currentSub = subResult.rows[0];
+      const existingRedemption = await client.query(
+        `SELECT 1 FROM voucher_redemptions WHERE store_id = $1 AND voucher_id = $2`,
+        [store_id, voucher.id]
+      );
 
-    if (currentSub && currentSub.plan_type === 'premium' && currentSub.end_date && new Date(currentSub.end_date) > new Date()) {
-      newEndDate = new Date(currentSub.end_date);
-    }
+      if (existingRedemption.rows.length > 0 && hasActivePremium) {
+        throw new Error("Your store has already claimed this voucher while your subscription is still active.");
+      }
 
+    // 3. Extend from current end_date if still active, otherwise start fresh from now
+    let newEndDate = hasActivePremium ? new Date(currentSub.end_date) : new Date();
     newEndDate.setDate(newEndDate.getDate() + Number(voucher.discount_value));
 
     if (currentSub) {
@@ -699,8 +706,9 @@ app.post('/api/vouchers/redeem', voucherLimiter, verifyUser, async (req, res) =>
       );
     }
 
+    // 4. Ignore duplicate constraint if re-claiming an expired subscription's voucher
     await client.query(
-      `INSERT INTO voucher_redemptions (store_id, voucher_id) VALUES ($1, $2)`,
+      `INSERT INTO voucher_redemptions (store_id, voucher_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
       [store_id, voucher.id]
     );
 
