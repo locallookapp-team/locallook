@@ -668,46 +668,50 @@ app.post('/api/vouchers/redeem', voucherLimiter, verifyUser, async (req, res) =>
       throw new Error("This voucher provides a payment discount. Please apply it during checkout instead of direct redemption.");
     }
 
-    // 1. Check the store's latest subscription FIRST
+    // 1. Always check the subscription with the furthest end_date (NULLS LAST)
     const subResult = await client.query(
-        `SELECT plan_type, end_date FROM subscriptions WHERE store_id = $1 ORDER BY created_at DESC LIMIT 1`,
-        [store_id]
-      );
-      const currentSub = subResult.rows[0];
-      const hasActivePremium = Boolean(
-        currentSub &&
-        currentSub.plan_type === 'premium' &&
-        currentSub.end_date &&
-        new Date(currentSub.end_date) > new Date()
-      );
+      `SELECT id, plan_type, end_date
+       FROM subscriptions
+       WHERE store_id = $1 AND status = 'active'
+       ORDER BY end_date DESC NULLS LAST, created_at DESC NULLS LAST
+       LIMIT 1`,
+      [store_id]
+    );
 
-      const existingRedemption = await client.query(
-        `SELECT 1 FROM voucher_redemptions WHERE store_id = $1 AND voucher_id = $2`,
-        [store_id, voucher.id]
-      );
+    const currentSub = subResult.rows[0];
+    const hasActivePremium = Boolean(
+      currentSub &&
+      currentSub.plan_type === 'premium' &&
+      currentSub.end_date &&
+      new Date(currentSub.end_date) > new Date()
+    );
 
-      if (existingRedemption.rows.length > 0 && hasActivePremium) {
-        throw new Error("Your store has already claimed this voucher while your subscription is still active.");
-      }
+    // 2. Block re-claiming ONLY if they already claimed it AND still have an active subscription
+    const existingRedemption = await client.query(
+      `SELECT 1 FROM voucher_redemptions WHERE store_id = $1 AND voucher_id = $2`,
+      [store_id, voucher.id]
+    );
+    if (existingRedemption.rows.length > 0 && hasActivePremium) {
+      throw new Error("Your store has already claimed this voucher while your subscription is still active.");
+    }
 
     // 3. Extend from current end_date if still active, otherwise start fresh from now
     let newEndDate = hasActivePremium ? new Date(currentSub.end_date) : new Date();
     newEndDate.setDate(newEndDate.getDate() + Number(voucher.discount_value));
 
-    let updatedSub;
-    if (currentSub) {
-      const updated = await client.query(
-        `UPDATE subscriptions SET plan_type = 'premium', status = 'active', end_date = $1 WHERE id = $2 RETURNING *`,
-        [newEndDate.toISOString(), currentSub.id]
-      );
-      updatedSub = updated.rows[0];
-    } else {
-      const inserted = await client.query(
-        `INSERT INTO subscriptions (store_id, plan_type, status, end_date) VALUES ($1, 'premium', 'active', $2) RETURNING *`,
-        [store_id, newEndDate.toISOString()]
-      );
-      updatedSub = inserted.rows[0];
-    }
+    // Expire any stale active rows for this store so only one active row exists
+    await client.query(
+      `UPDATE subscriptions SET status = 'expired' WHERE store_id = $1 AND status = 'active'`,
+      [store_id]
+    );
+
+    const inserted = await client.query(
+      `INSERT INTO subscriptions (store_id, plan_type, status, end_date)
+       VALUES ($1, 'premium', 'active', $2)
+       RETURNING *`,
+      [store_id, newEndDate.toISOString()]
+    );
+    const updatedSub = inserted.rows[0];
 
     await client.query(
       `INSERT INTO voucher_redemptions (store_id, voucher_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
@@ -1123,7 +1127,13 @@ app.post('/api/webhooks/paymongo', async (req, res) => {
           thirtyDaysFromNow.setDate(thirtyDaysFromNow.getDate() + 30);
 
           // 1. Grant Premium Subscription
-          const subCheck = await db.query(`SELECT id FROM subscriptions WHERE store_id = $1 LIMIT 1`, [storeId]);
+          const subCheck = await db.query(`
+            SELECT plan_type, end_date 
+            FROM subscriptions 
+            WHERE store_id = $1 AND status = 'active'
+            ORDER BY end_date DESC NULLS LAST, created_at DESC NULLS LAST
+            LIMIT 1
+          `, [storeId]);
           if (subCheck.rows.length > 0) {
             await db.query(`UPDATE subscriptions SET plan_type = 'premium', status = 'active', end_date = $1 WHERE store_id = $2`, [thirtyDaysFromNow.toISOString(), storeId]);
           } else {
